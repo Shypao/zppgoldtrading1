@@ -35,6 +35,7 @@
     -webkit-font-smoothing:antialiased;
   }
   .is-hidden{display:none!important;}
+  #sessionRetry[hidden]{display:none;}
   .login-screen{
     min-height:100vh;
     padding:36px 20px;
@@ -1149,7 +1150,12 @@
       <p>Secure buying, inventory, and liquidation ledger</p>
     </div>
     <div class="login-options">
-      <form class="login-card unified" onsubmit="signIn(event)">
+      <div class="login-card unified" id="sessionCheck">
+        <h2>Checking session</h2>
+        <p id="sessionStatus" role="status">Checking your session…</p>
+        <button class="btn secondary" id="sessionRetry" type="button" onclick="initializeAuth()" hidden>Retry connection</button>
+      </div>
+      <form class="login-card unified is-hidden" id="loginForm" onsubmit="signIn(event)">
         <h2>Sign in</h2>
         <p>Use your assigned account. Your access will be set automatically.</p>
         <div class="field"><label for="login_username">Username</label><input id="login_username" autocomplete="username" required autofocus></div>
@@ -1190,6 +1196,6 @@
   </main>
 </div>
 
-<script src="./app.js?v=20261110-latest-purchases"></script>
+<script src="./app.js?v=20261110-session-recovery"></script>
 </body>
 </html>

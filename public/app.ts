@@ -5,6 +5,7 @@
 let db = { rates:[], customers:[], stock:[], inventoryPools:[], liquidationBatches:[], liquidations:[], refiningBatches:[], retailSales:[] };
 let currentTab = 'dashboard';
 let currentUser = null;
+let sessionCheckBusy = false;
 let userAccounts = [];
 let currentCashflow = null;
 let cashflowSyncBusy = false;
@@ -231,6 +232,8 @@ function canOverrideBuyingRate(){ return isAdmin()||staffRateEditingUnlocked(); 
 function allowedTabs(){ return TABS.filter(tab=>isAdmin()||tab.staff); }
 function showLogin(){
   currentUser=null;
+  document.getElementById('sessionCheck')?.classList.add('is-hidden');
+  document.getElementById('loginForm')?.classList.remove('is-hidden');
   document.getElementById('appShell')?.classList.add('is-hidden');
   document.getElementById('loginScreen')?.classList.remove('is-hidden');
 }
@@ -247,13 +250,38 @@ function showApp(){
   }
 }
 async function initializeAuth(){
+  if(sessionCheckBusy)return;
+  sessionCheckBusy=true;
+  const status=document.getElementById('sessionStatus'),retry=document.getElementById('sessionRetry');
+  if(status)status.textContent='Checking your session…';
+  if(retry)retry.hidden=true;
+  if(!currentUser){
+    document.getElementById('loginForm')?.classList.add('is-hidden');
+    document.getElementById('sessionCheck')?.classList.remove('is-hidden');
+  }
   try{
-    const response=await fetch('/api/session?includeState=1',{cache:'no-store'});
-    if(!response.ok){ showLogin(); return; }
-    const result=await response.json();
-    if(!result.authenticated||!result.user){ showLogin(); return; }
-    currentUser=result.user;showApp();if(result.state)await acceptServerLedger(result.state);else await loadDB();
-  }catch(error){ console.error('Session check failed',error); showLogin(); }
+    for(let attempt=0;attempt<3;attempt++){
+      try{
+        const signal=typeof AbortSignal!=='undefined'&&typeof AbortSignal.timeout==='function'?AbortSignal.timeout(15000):undefined;
+        const response=await fetch('/api/session?includeState=1',{cache:'no-store',signal});
+        if(response.status===401){showLogin();return;}
+        if(!response.ok)throw new Error('Session server returned HTTP '+response.status);
+        const result=await response.json();
+        if(result.authenticated===false){showLogin();return;}
+        if(result.authenticated!==true||!result.user)throw new Error('Invalid session response');
+        currentUser=result.user;showApp();
+        try{if(result.state)await acceptServerLedger(result.state);else await loadDB();}
+        catch(error){console.error('Ledger startup failed',error);toast('Could not load records. Please refresh and try again.');}
+        return;
+      }catch(error){
+        if(attempt<2){await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)));continue;}
+        console.error('Session check failed',error);
+        if(status)status.textContent='Could not connect to verify your session. Check your connection and retry.';
+        if(retry)retry.hidden=false;
+        if(currentUser)toast('Connection interrupted. Your session has not been cleared.');
+      }
+    }
+  }finally{sessionCheckBusy=false;}
 }
 async function signIn(event){
   event.preventDefault();
