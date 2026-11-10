@@ -285,13 +285,17 @@ function cookies(request: IncomingMessage): Record<string, string> {
   }));
 }
 
-function signSession(userId: string, expiresAt: number): string {
-  const payload = Buffer.from(JSON.stringify({ userId, expiresAt }), 'utf8').toString('base64url');
+function signSession(userId: string, expiresAt: number, sessionId = randomBytes(24).toString('base64url')): string {
+  const payload = Buffer.from(JSON.stringify({ userId, expiresAt, sessionId }), 'utf8').toString('base64url');
   const signature = createHmac('sha256', sessionSecret).update(payload).digest('base64url');
   return `${payload}.${signature}`;
 }
 
-async function sessionUser(request: IncomingMessage): Promise<AuthUser | null> {
+function sessionCookie(token: string, maxAge = sessionLifetimeMs / 1000): string {
+  return `zpp_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${isVercel ? '; Secure' : ''}`;
+}
+
+function verifiedSession(request: IncomingMessage): { userId: string; expiresAt: number; sessionId: string } | null {
   const token = cookies(request).zpp_session;
   if (!token) return null;
   const [payload, suppliedSignature] = token.split('.');
@@ -300,17 +304,30 @@ async function sessionUser(request: IncomingMessage): Promise<AuthUser | null> {
   const suppliedBuffer = Buffer.from(suppliedSignature);
   const expectedBuffer = Buffer.from(expectedSignature);
   if (suppliedBuffer.length !== expectedBuffer.length || !timingSafeEqual(suppliedBuffer, expectedBuffer)) return null;
-  let session: { userId: string; expiresAt: number };
+  let session: { userId: string; expiresAt: number; sessionId?: string };
   try {
-    session = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { userId: string; expiresAt: number };
+    session = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
   } catch {
     return null;
   }
   if (!session.userId || !Number.isFinite(session.expiresAt) || session.expiresAt <= Date.now()) return null;
+  // Older cookies have no session ID. Keep their signed identity through renewals.
+  return { ...session, sessionId: session.sessionId || suppliedSignature };
+}
+
+async function sessionUser(request: IncomingMessage, response: ServerResponse): Promise<AuthUser | null> {
+  const session = verifiedSession(request);
+  if (!session) return null;
   const account = await dbGet<{
     username: string; displayName: string; role: UserRole; active: number;
-  }>('SELECT username, display_name AS displayName, role, active FROM users WHERE id = ?', [session.userId]);
+  }>(`SELECT username, display_name AS displayName, role, active FROM users WHERE id = ?
+    AND NOT EXISTS (SELECT 1 FROM settings WHERE key = ? AND CAST(value AS INTEGER) > ?)`,
+  [session.userId, `session_revoked:${session.sessionId}`, Date.now()]);
   if (!account?.active) return null;
+  // Active API use extends the session; an expired token must still require sign-in.
+  if (request.url?.startsWith('/api/')) {
+    response.setHeader('Set-Cookie', sessionCookie(signSession(session.userId, Date.now() + sessionLifetimeMs, session.sessionId)));
+  }
   return { id: session.userId, username: account.username, displayName: account.displayName, role: account.role };
 }
 
@@ -1049,16 +1066,22 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       if (!valid || !row) return sendJson(response, 401, { error: 'Invalid username or password' });
       const user: AuthUser = { id: row.id, username: row.username, displayName: row.display_name, role: row.role };
       const token = signSession(user.id, Date.now() + sessionLifetimeMs);
-      const secure = isVercel ? '; Secure' : '';
       const state=url.searchParams.get('includeState')==='1'?await publicStateFor(user):undefined;
-      return sendJson(response, 200, { user, state }, { 'Set-Cookie': `zpp_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${secure}` });
+      return sendJson(response, 200, { user, state }, { 'Set-Cookie': sessionCookie(token) });
     }
     if (request.method === 'POST' && url.pathname === '/api/logout') {
-      const secure = isVercel ? '; Secure' : '';
-      return sendJson(response, 200, { ok: true }, { 'Set-Cookie': `zpp_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}` });
+      const session = verifiedSession(request);
+      if (session) {
+        const now = Date.now();
+        await dbBatch([
+          { sql: 'INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)', args: [`session_revoked:${session.sessionId}`, String(now + sessionLifetimeMs)] },
+          { sql: "DELETE FROM settings WHERE key GLOB 'session_revoked:*' AND CAST(value AS INTEGER) <= ?", args: [now] }
+        ]);
+      }
+      return sendJson(response, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
     }
     if (request.method === 'GET' && url.pathname === '/api/session') {
-      const user = await sessionUser(request);
+      const user = await sessionUser(request, response);
       const state=user&&url.searchParams.get('includeState')==='1'?await publicStateFor(user):undefined;
       return sendJson(response, 200, user ? { authenticated: true, user, state } : { authenticated: false });
     }
@@ -1066,7 +1089,7 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       const row=await dbGet<{value:string}>("SELECT value FROM settings WHERE key = 'pricing'");
       return sendJson(response, 200, publicPricingPayload(row?JSON.parse(row.value):null), { 'Access-Control-Allow-Origin': '*', Vary: 'Origin' });
     }
-    const user = await sessionUser(request);
+    const user = await sessionUser(request, response);
     if (url.pathname.startsWith('/api/') && !user) return sendJson(response, 401, { error: 'Sign in required' });
     if (request.method === 'GET' && url.pathname === '/api/state') return sendJson(response, 200, await publicStateFor(user!));
     if (request.method === 'GET' && url.pathname === '/api/cashflow') {
