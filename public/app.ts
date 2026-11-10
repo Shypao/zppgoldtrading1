@@ -650,8 +650,14 @@ function dashboardSearchValue(...values){ return esc(values.filter(value=>value!
 function purchaseHistoryDateMatch(item){
   return (!purchaseHistoryFrom||item.date>=purchaseHistoryFrom)&&(!purchaseHistoryTo||item.date<=purchaseHistoryTo);
 }
+function purchaseNewestFirst(a,b){
+  const dateOrder=String(b.date||'').localeCompare(String(a.date||''));
+  if(dateOrder)return dateOrder;
+  const first=Date.parse(String(a.recordedAt||'')),second=Date.parse(String(b.recordedAt||''));
+  return (Number.isFinite(second)?second:0)-(Number.isFinite(first)?first:0);
+}
 function purchaseHistoryRecords(){
-  return db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)).slice().sort((a,b)=>b.date.localeCompare(a.date));
+  return db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)).slice().sort(purchaseNewestFirst);
 }
 function applyPurchaseHistoryDates(){
   const from=val('purchase_history_from'),to=val('purchase_history_to');
@@ -4933,7 +4939,7 @@ function purchaseSellerKey(item){
 }
 function purchaseSellerGroups(purchases){
   const groups=new Map();
-  purchases.forEach(item=>{
+  purchases.slice().sort(purchaseNewestFirst).forEach(item=>{
     const key=purchaseSellerKey(item);
     if(!groups.has(key))groups.set(key,{key,date:item.date,seller:String(item.customerName||'').trim()||'Walk-in',items:[],weight:0,payout:0});
     const group=groups.get(key);group.items.push(item);group.weight+=Number(item.netWeight||0);group.payout+=Number(item.payout||0);
@@ -4988,13 +4994,13 @@ function renderReports(){
   const allReadyStock=db.stock.filter(s=>!s.inventoryPoolId&&!s.refiningBatchId&&(s.status==='Available'||s.status==='For Refining')&&s.currentWeight>0);
   const readyStock=allReadyStock.filter(readinessDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
   const renderPurchaseReport=()=>{
-    const purchases=allPurchases.filter(purchaseHistoryDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
+    const purchases=allPurchases.filter(purchaseHistoryDateMatch).slice().sort(purchaseNewestFirst);
     const sellerGroups=purchaseSellerGroups(purchases);
     const purchaseWeight=purchases.reduce((sum,item)=>sum+Number(item.netWeight||0),0);
     const purchasePayout=purchases.reduce((sum,item)=>sum+Number(item.payout||0),0);
     return `<div id="dashboard_report_content" class="dashboard-report-content">
   <section class="block recent-purchases purchase-history">
-    <div class="batch-head"><div><h2 class="block-title">Purchase</h2><p class="form-note">Items are grouped by seller and purchase date. Choose a metal to view its items.</p></div><div class="form-actions"><button class="btn secondary small" onclick="openCustomerHistoryModal()">View customer history</button><button class="btn small" onclick="exportPurchases()">Download purchase CSV</button></div></div>
+    <div class="batch-head"><div><h2 class="block-title">Purchase</h2><p class="form-note">Newest transactions first, grouped by seller and purchase date. Choose a metal to view its items.</p></div><div class="form-actions"><button class="btn secondary small" onclick="openCustomerHistoryModal()">View customer history</button><button class="btn small" onclick="exportPurchases()">Download purchase CSV</button></div></div>
     <div class="purchase-history-filter-card">
       <div class="purchase-history-filter-top"><div><strong>Purchase date</strong><span>Choose a date range or use a quick option.</span></div><div class="purchase-history-presets"><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('today')">Today</button><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('month')">This month</button><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('all')" ${purchaseHistoryFrom||purchaseHistoryTo?'':'disabled'}>Clear dates</button></div></div>
       <div class="purchase-history-date-row"><div class="field"><label for="purchase_history_from">From</label><input id="purchase_history_from" type="date" value="${esc(purchaseHistoryFrom)}"></div><div class="field"><label for="purchase_history_to">To</label><input id="purchase_history_to" type="date" value="${esc(purchaseHistoryTo)}"></div><button class="btn" onclick="applyPurchaseHistoryDates()">Apply dates</button></div>

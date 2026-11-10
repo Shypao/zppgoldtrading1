@@ -354,3 +354,25 @@ test('seller rows retain Print receipt and Edit with correct single and multiple
   const edits=api.sellerAction(key,'edit');assert.match(edits.html,/Choose item to edit/);
   for(const id of ['a','b','c'])assert.ok(edits.html.includes('data-purchase-action-id="'+id+'"'));
 });
+
+
+test('Purchase list puts latest same-day transaction first and updates seller order using its newest item',async()=>{
+  const api=await loadDashboardReports();
+  const base={date:'2026-11-10',metal:'Gold',karat:'18K',status:'Available',itemType:'Scrap',netWeight:1,payout:100};
+  const stock=[
+    {...base,id:'old',batchId:'b-old',customerName:'Early seller',recordedAt:'2026-11-10T01:00:00Z'},
+    {...base,id:'mid',batchId:'b-mid',customerName:'Middle seller',recordedAt:'2026-11-10T03:00:00Z'},
+    {...base,id:'yesterday',batchId:'b-yesterday',date:'2026-11-09',customerName:'Yesterday seller',recordedAt:'2026-11-09T15:00:00Z'},
+    {...base,id:'new',batchId:'b-new',customerName:'Newest seller',recordedAt:'2026-11-10T05:00:00Z'},
+    {...base,id:'old-newest',batchId:'b-old-newest',customerName:'Early seller',recordedAt:'2026-11-10T06:00:00Z'},
+    {...base,id:'legacy',batchId:'b-legacy',customerName:'Legacy seller',recordedAt:'invalid'}
+  ];
+  const before=JSON.stringify(stock),groups=api.purchaseSellerGroups(stock);
+  assert.deepEqual(Array.from(groups,group=>group.seller),['Early seller','Newest seller','Middle seller','Legacy seller','Yesterday seller']);
+  assert.deepEqual(Array.from(groups[0].items,item=>item.id),['old-newest','old']);
+  assert.equal(groups[0].payout,200);assert.equal(groups[0].weight,2);
+  api.setState(testState(stock,'purchases'));const html=api.renderReports();
+  assert.ok(html.indexOf('<strong>Early seller</strong>')<html.indexOf('<strong>Newest seller</strong>'));
+  assert.ok(html.indexOf('<strong>Newest seller</strong>')<html.indexOf('<strong>Middle seller</strong>'));
+  assert.equal(JSON.stringify(stock),before);
+});
