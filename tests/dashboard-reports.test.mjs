@@ -337,20 +337,30 @@ test('unnamed sellers remain separate across transactions but group items from t
 });
 
 
-test('seller rows retain Print receipt and Edit with correct single and multiple targets',async()=>{
+test('seller Receipt shows separate original transactions and keeps Edit targets',async()=>{
   const api=await loadDashboardReports();
   const base={date:'2026-11-07',customerName:'Seller',metal:'Gold',karat:'18K',itemType:'Scrap',netWeight:1,payout:100,status:'Available'};
-  const a={...base,id:'a',batchId:'buy-a'},b={...base,id:'b',batchId:'buy-a'},c={...base,id:'c',batchId:'buy-c'};
+  const a={...base,id:'a',batchId:'buy-a'},b={...base,id:'b',batchId:'buy-a'},c={...base,id:'c',batchId:'buy-c'},d={...base,id:'d',batchId:'buy-d'};
   api.setState(testState([a],'purchases'));
   let key=api.purchaseSellerGroups([a])[0].key;
   assert.match(api.renderReports(),/openPurchaseSellerAction\(this,'receipt'\)[^>]*>Receipt/);
   assert.match(api.renderReports(),/openPurchaseSellerAction\(this,'edit'\)[^>]*>Edit/);
   assert.equal(api.sellerAction(key,'receipt').opened,'receipt:buy-a');
   assert.equal(api.sellerAction(key,'edit').opened,'edit:a');
-  api.setState(testState([a,b,c],'purchases'));
+  api.setState(testState([a,b,c,d,{...a,id:'old',date:'2026-11-06',batchId:'buy-old'}],'purchases'));
   const receipts=api.sellerAction(key,'receipt');
-  assert.equal(receipts.opened,'receipt:buy-a');assert.equal(receipts.html,'');
-  assert.deepEqual(Array.from(receipts.receiptItemIds),['a','b','c']);
+  assert.equal(receipts.opened,'','multiple receipts are not combined automatically');
+  assert.match(receipts.html,/Choose receipt/);
+  assert.equal((receipts.html.match(/data-purchase-action-id=/g)||[]).length,3);
+  for(const id of ['buy-a','buy-c','buy-d'])assert.ok(receipts.html.includes('data-purchase-action-id="'+id+'"'));
+  assert.match(receipts.html,/data-purchase-item-ids="\[&quot;a&quot;,&quot;b&quot;\]"/);
+  assert.doesNotMatch(receipts.html,/buy-old/);
+  assert.match(receipts.html,/openPurchaseReceipt\(this.dataset.purchaseActionId,JSON.parse\(this.dataset.purchaseItemIds\)\)/);
+  api.setState(testState([a,b],'purchases'));
+  const singleReceipt=api.sellerAction(key,'receipt');
+  assert.equal(singleReceipt.opened,'receipt:buy-a');
+  assert.deepEqual(Array.from(singleReceipt.receiptItemIds),['a','b']);
+  api.setState(testState([a,b,c],'purchases'));
   const edits=api.sellerAction(key,'edit');assert.match(edits.html,/Choose item to edit/);
   for(const id of ['a','b','c'])assert.ok(edits.html.includes('data-purchase-action-id="'+id+'"'));
 });

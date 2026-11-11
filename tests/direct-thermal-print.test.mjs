@@ -144,3 +144,28 @@ test('RawBT setup remains available for Android tablets in desktop-site mode wit
   h.context.navigator={userAgent:'Mozilla/5.0 (X11; CrOS x86_64) Chrome/130.0.0.0',maxTouchPoints:10};assert.equal(h.api.androidThermalPrinting(),false);
   h.context.navigator={userAgent:'Desktop identity',userAgentData:{platform:'Android'},maxTouchPoints:0};assert.equal(h.api.androidThermalPrinting(),true);
 });
+
+test('separate receipts for the same seller print only their original transaction in browser and RawBT',async()=>{
+  const h=await harness({method:'rawbt'});
+  h.items.forEach(item=>{item.customerName='Same seller';});
+  h.items.push({...h.items[0],id:'silver-receipt',batchId:'buy-silver',metal:'Silver',karat:'925',netWeight:5,rate:100,payout:500});
+  h.items.push({...h.items[0],id:'platinum-receipt',batchId:'buy-platinum',metal:'Platinum',karat:'950',netWeight:1,rate:700,payout:700});
+  for(const [batchId,expected,excluded] of [
+    ['buy-test',['Gold 22K','Gold 21K','329,217'],['Silver 925','Platinum 950']],
+    ['buy-silver',['Silver 925','PHP 500'],['Gold 22K','Gold 21K','Platinum 950','329,217']],
+    ['buy-platinum',['Platinum 950','PHP 700'],['Gold 22K','Gold 21K','Silver 925','329,217']]
+  ]){
+    h.api.openPurchaseReceipt(batchId);
+    const preview=h.appended.at(-1).innerHTML;
+    assert.match(preview,/Print receipt/);
+    h.api.printPurchaseReceipt(batchId);
+    const raw=Buffer.from(h.context.window.location.href.split(',')[1].split('#')[0],'base64').toString('binary');
+    let payload;
+    h.context.window.open=()=>{payload=JSON.parse(h.storage.get('zp_thermal_receipt_print'));return {};};
+    h.api.printPurchaseReceipt(batchId,'browser');
+    for(const output of [preview,raw,payload.html]){
+      for(const text of expected)assert.ok(output.includes(text),batchId+' contains '+text);
+      for(const text of excluded)assert.ok(!output.includes(text),batchId+' excludes '+text);
+    }
+  }
+});

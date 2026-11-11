@@ -4990,10 +4990,16 @@ function openPurchaseSellerAction(button,action){
   const items=db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)&&purchaseSellerKey(item)===button.dataset.purchaseSellerKey);
   if(!items.length){toast('These purchases are no longer available in this date range');return;}
   if(action==='edit'&&items.length===1){openInventoryEdit(items[0].id);return;}
-  if(action==='receipt'){openPurchaseReceipt(items[0].batchId||items[0].id,items.map(item=>item.id));return;}
+  const receipts=new Map();
+  if(action==='receipt')items.slice().sort(purchaseNewestFirst).forEach(item=>{
+    const id=item.batchId||item.id;
+    if(!receipts.has(id))receipts.set(id,{id,records:[]});
+    receipts.get(id).records.push(item);
+  });
+  const rows=action==='receipt'?[...receipts.values()]:items.map(item=>({id:item.id,records:[item]}));
+  if(action==='receipt'&&rows.length===1){openPurchaseReceipt(rows[0].id,rows[0].records.map(item=>item.id));return;}
   closePurchaseSellerItems();purchaseSellerReturnFocus=button;
   const modal=document.createElement('div');modal.id='purchase_seller_items_modal';modal.className='modal-backdrop';
-  const rows=items.map(item=>({id:item.id,records:[item]}));
   modal.innerHTML=`<div class="inventory-move-modal purchase-seller-items-modal" role="dialog" aria-modal="true" aria-labelledby="purchase_seller_items_title"><div class="summary-modal-head"><div><p class="eyebrow">${esc(items[0].customerName||'Walk-in')} · ${esc(fmtDate(items[0].date))}</p><h2 id="purchase_seller_items_title">${action==='receipt'?'Choose receipt to print':'Choose item to edit'}</h2></div><button class="modal-close" type="button" onclick="closePurchaseSellerItems()" aria-label="Close">×</button></div>${tableOrEmpty(rows,row=>`<tr><td>${action==='receipt'?esc(row.id):`${esc(row.records[0].metal)} ${esc(gradeLabel(row.records[0].metal,row.records[0].karat))} · ${esc(row.records[0].itemType)}`}</td><td>${row.records.length}</td><td class="num">${fmtWeight(row.records.reduce((sum,item)=>sum+Number(item.netWeight||0),0))}</td><td class="num">${fmtMoney(row.records.reduce((sum,item)=>sum+Number(item.payout||0),0))}</td><td><button type="button" class="btn secondary small" data-purchase-action-id="${esc(row.id)}" data-purchase-item-ids="${esc(JSON.stringify(row.records.map(item=>item.id)))}" onclick="${action==='receipt'?'openPurchaseReceipt(this.dataset.purchaseActionId,JSON.parse(this.dataset.purchaseItemIds))':'openInventoryEdit(this.dataset.purchaseActionId)'}">${action==='receipt'?'Print receipt':'Edit'}</button></td></tr>`,[action==='receipt'?'Receipt':'Item','Items','Net weight','Payout','Action'])}</div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closePurchaseSellerItems();});
   modal.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();closePurchaseSellerItems();}});
