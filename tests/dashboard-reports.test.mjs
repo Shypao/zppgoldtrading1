@@ -17,6 +17,7 @@ async function loadDashboardReports() {
     dailyMetalPurityBreakdownMarkup,
     purchaseTotalsByPurity,
     purchaseSellerGroups,
+    setLiquidationDates(from,to){liquidationHistoryFrom=from;liquidationHistoryTo=to;},
     sellerAction(key,action) {
       let html='',opened='',receiptItemIds=[];
       const oldReceipt=openPurchaseReceipt,oldEdit=openInventoryEdit;
@@ -385,4 +386,22 @@ test('Purchase list puts latest same-day transaction first and updates seller or
   assert.ok(html.indexOf('<strong>Early seller</strong>')<html.indexOf('<strong>Newest seller</strong>'));
   assert.ok(html.indexOf('<strong>Newest seller</strong>')<html.indexOf('<strong>Middle seller</strong>'));
   assert.equal(JSON.stringify(stock),before);
+});
+
+
+test('liquidation profit subnote uses total profit over total cost for the selected dates',async()=>{
+  const api=await loadDashboardReports();
+  const state=testState([],'liquidations');
+  state.db.liquidations=[
+    {id:'L-1',date:'2026-11-02',cost:100,proceeds:110,margin:10,lines:[]},
+    {id:'L-2',date:'2026-11-17',cost:900,proceeds:1080,margin:180,lines:[]},
+    {id:'L-3',date:'2026-10-20',cost:10000,proceeds:20000,margin:10000,lines:[]}
+  ];
+  api.setState(state);api.setLiquidationDates('2026-11-01','2026-11-18');
+  assert.match(api.renderReports(),/Profit on cost: 19\.00%/);
+  state.db.liquidations=[{id:'L-4',date:'2026-11-17',cost:200,proceeds:180,margin:-20,lines:[]}];
+  assert.match(api.renderReports(),/Profit on cost: -10\.00%/);
+  state.db.liquidations=[{id:'L-5',date:'2026-11-17',cost:0,proceeds:100,margin:100,lines:[]}];
+  const zero=api.renderReports();
+  assert.match(zero,/Profit on cost: —/);assert.doesNotMatch(zero,/Infinity%|NaN%/);
 });

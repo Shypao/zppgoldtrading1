@@ -6890,6 +6890,7 @@ function renderLiquidationHistory() {
     const totalCost = liquidations.reduce((sum, item) => sum + Number(item.cost || 0), 0);
     const totalSold = liquidations.reduce((sum, item) => sum + Number(item.proceeds || 0), 0);
     const totalProfit = liquidations.reduce((sum, item) => sum + Number(item.margin || 0), 0);
+    const profitOnCost = totalCost > 0 ? `${(totalProfit / totalCost * 100).toFixed(2)}%` : '—';
     return `<section class="block">
     <div class="batch-head"><div><h2 class="block-title">Liquidation</h2><p class="form-note">Administrator record of all completed liquidation batches.</p></div><button class="btn small" onclick="exportLiquidations()">Download liquidation CSV</button></div>
     <div class="purchase-history-filter-card">
@@ -6902,7 +6903,7 @@ function renderLiquidationHistory() {
       <div class="stat"><div class="label">Liquidation batches</div><div class="value">${liquidations.length}</div></div>
       <div class="stat"><div class="label">Total cost</div><div class="value">${fmtMoney(totalCost)}</div></div>
       <div class="stat"><div class="label">Total sold</div><div class="value">${fmtMoney(totalSold)}</div></div>
-      <div class="stat"><div class="label">Total profit</div><div class="value" style="color:${totalProfit >= 0 ? 'var(--sage)' : 'var(--rust)'}">${fmtMoney(totalProfit)}</div></div>
+      <div class="stat"><div class="label">Total profit</div><div class="value" style="color:${totalProfit >= 0 ? 'var(--sage)' : 'var(--rust)'}">${fmtMoney(totalProfit)}</div><div class="sub">Profit on cost: ${profitOnCost}</div></div>
     </div>
     ${tableOrEmpty(liquidations, l => `<tr data-dashboard-search="${dashboardSearchValue(l.id, liquidationDisplayId(l.id), l.date, fmtDate(l.date), l.buyer, l.metal, l.paymentStatus)}"><td><button class="link-button" style="white-space:nowrap" onclick="openLiquidationDetails('${l.id}')">${esc(liquidationDisplayId(l.id))}</button></td><td>${fmtDate(l.date)}</td><td>${esc(l.buyer)}</td><td class="num">${liquidationItemCount(l)}</td>
       <td class="num">${fmtMoney(l.cost)}</td><td class="num">${fmtMoney(l.proceeds)}</td><td class="num" style="color:${l.margin >= 0 ? 'var(--sage)' : 'var(--rust)'}">${fmtMoney(l.margin)}</td><td>${esc(l.paymentStatus || '—')}</td><td><div class="form-actions"><button class="btn secondary small" onclick="openLiquidationDetails('${l.id}')">Details</button>${adminEditButton('Liquidation', l.id)}</div></td></tr>`, ['ID', 'Date', 'Buyer / refiner', 'Items', 'Total cost', 'Total sold', 'Profit', 'Status', 'Actions'], 'No liquidations recorded yet.')}
