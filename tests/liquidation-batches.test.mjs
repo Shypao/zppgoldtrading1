@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -2344,4 +2345,88 @@ test('cashflow offers admin cancellation and keeps reverted transactions as non-
   assert.match(api.cashflowDetailRows(),/Reverted · cancellation recorded/);
   assert.match(api.cashflowAdjustmentRows(),/Purchase reverted/);
   assert.match(api.cashflowAdjustmentRows(),/\+PHP 500/);
+});
+
+test('liquidation batch merge accepts reserved pooled and partial lines without deducting inventory again',async()=>{
+  const api=await loadInventoryApi(),state=stateFixture();
+  state.stock=[
+    {id:'pooled',metal:'Gold',karat:'18K',itemType:'Scrap',status:'Liquidated',netWeight:5,currentWeight:0,cost:0,payout:500,inventoryPoolId:'POOL-A'},
+    {id:'partial',metal:'Silver',karat:'925',itemType:'Scrap',status:'Available',netWeight:5,currentWeight:3,cost:300,payout:500},
+    {id:'whole',metal:'Gold',karat:'24K',itemType:'Scrap',status:'For Liquidation',liquidationBatchId:'LB-2',netWeight:4,currentWeight:4,cost:400,payout:400}
+  ];
+  state.inventoryPools=[{id:'POOL-A',metal:'Gold',karat:'18K',itemIds:['pooled'],originalWeight:5,originalCost:500,remainingWeight:0,remainingCost:0,status:'FULLY LIQUIDATED'}];
+  state.liquidationBatches=[
+    {id:'LB-1',name:'Pooled dispatch',buyer:'Old buyer',metal:'Gold',poolId:'POOL-A',poolName:'Gold pool',lines:[{itemId:'pooled',previousStatus:'Available',weight:5,cost:500,automaticCost:500,pooledAllocation:true}]},
+    {id:'LB-2',name:'Mixed dispatch',buyer:'Other buyer',metal:'Mixed',lines:[{itemId:'partial',previousStatus:'Available',weight:2,cost:200,pooledAllocation:true,partialAllocation:true,costBasisOverridden:true},{itemId:'whole',previousStatus:'Available',weight:4,cost:400}]}
+  ];
+  const originalStock=JSON.parse(JSON.stringify(state.stock));api.setState(state);
+  const merged=api.mergeOpenLiquidationBatches(['LB-1','LB-2'],'Combined','New buyer');
+  assert.equal(merged.batches.length,1);assert.equal(merged.result.lines.length,3);
+  assert.deepEqual(JSON.parse(JSON.stringify(merged.stock.slice(0,2))),originalStock.slice(0,2),'already-reserved balances and pool links remain unchanged');
+  assert.equal(merged.stock[2].liquidationBatchId,merged.result.id);
+  assert.equal(merged.result.lines[0].sourcePoolId,'POOL-A','batch-level pool trace survives the merge');
+  assert.equal(merged.result.lines[1].partialAllocation,true);assert.equal(merged.result.lines[1].costBasisOverridden,true);
+  assert.equal(merged.result.lines.reduce((sum,line)=>sum+line.weight,0),11);
+  assert.equal(merged.result.lines.reduce((sum,line)=>sum+line.cost,0),1100);
+  const verifyServer=()=>{
+    const script=`import {validateLedgerIntegrity} from './src/server.ts';validateLedgerIntegrity(${JSON.stringify(state)});`;
+    const check=spawnSync(process.execPath,['--experimental-strip-types','--input-type=module','--eval',script],{cwd:new URL('..',import.meta.url),encoding:'utf8',env:{...process.env,ZPP_UPSTREAM_URL:'http://unused.invalid'}});
+    assert.equal(check.status,0,check.stderr);
+  };
+  verifyServer();
+  const completed=await api.completeBatch(merged.result.id,1200);
+  verifyServer();
+  assert.equal(completed.batches.length,0);assert.equal(completed.liquidations.at(-1).cost,1100);
+  assert.equal(completed.stock.find(item=>item.id==='partial').currentWeight,3);
+  assert.equal(completed.stock.find(item=>item.id==='whole').currentWeight,0);
+});
+
+test('batch merge still rejects stale full-item links and invalid reserved allocations without changing state',async()=>{
+  for(const pooled of [false,true]){
+    const api=await loadInventoryApi(),state=stateFixture();
+    state.stock=[{id:'a',metal:'Gold',karat:'18K',status:'Available',netWeight:5,currentWeight:4,cost:400},{id:'b',metal:'Gold',karat:'18K',status:'For Liquidation',liquidationBatchId:'LB-2',netWeight:1,currentWeight:1,cost:100}];
+    state.liquidationBatches=[{id:'LB-1',name:'First',buyer:'Buyer',metal:'Gold',lines:[{itemId:'a',previousStatus:'Available',weight:2,cost:200,pooledAllocation:pooled}]},{id:'LB-2',name:'Second',buyer:'Buyer',metal:'Gold',lines:[{itemId:'b',previousStatus:'Available',weight:1,cost:100}]}];
+    api.setState(state);const before=JSON.stringify(state);
+    assert.throws(()=>api.mergeOpenLiquidationBatches(['LB-1','LB-2'],'Combined','Buyer'),/items changed/);
+    assert.equal(JSON.stringify(state),before);
+  }
+});
+
+
+test('merging two pooled liquidation batches preserves each pool identity and source balances',async()=>{
+  const api=await loadInventoryApi(),state=stateFixture();
+  state.stock=['a','b'].map(id=>({id,metal:'Gold',karat:'18K',status:'Liquidated',inventoryPoolId:'POOL-'+id,netWeight:5,currentWeight:0,cost:0}));
+  state.inventoryPools=state.stock.map(item=>({id:item.inventoryPoolId,metal:'Gold',karat:'18K',itemIds:[item.id],originalWeight:5,originalCost:500,remainingWeight:0,remainingCost:0,status:'FULLY LIQUIDATED'}));
+  state.liquidationBatches=state.stock.map((item,index)=>({id:'LB-'+index,name:'Pool dispatch',buyer:'Buyer',metal:'Gold',poolId:item.inventoryPoolId,lines:[{itemId:item.id,previousStatus:'Available',weight:5,cost:500,pooledAllocation:true}]}));
+  const before=JSON.stringify(state.stock);api.setState(state);
+  const merged=api.mergeOpenLiquidationBatches(['LB-0','LB-1'],'Combined','Buyer');
+  assert.equal(JSON.stringify(merged.stock),before);
+  assert.equal(merged.result.poolId,undefined);
+  assert.deepEqual(Array.from(merged.result.poolIds),['POOL-a','POOL-b']);
+  assert.deepEqual(Array.from(merged.result.lines,line=>line.sourcePoolId),['POOL-a','POOL-b']);
+  assert.equal(api.liquidationItemCount(merged.result),2);
+});
+
+test('merging partial batches from the same item preserves separate reserved lines and their total cost',async()=>{
+  const api=await loadInventoryApi(),state=stateFixture();
+  state.stock=[{id:'source',metal:'Gold',karat:'18K',status:'Liquidated',netWeight:5,currentWeight:0,cost:0}];
+  state.liquidationBatches=[2,3].map((weight,index)=>({id:'LB-'+index,name:'Partial dispatch',buyer:'Buyer',metal:'Gold',lines:[{itemId:'source',previousStatus:'Available',weight,cost:weight*100,pooledAllocation:true,partialAllocation:true}]}));
+  api.setState(state);
+  const merged=api.mergeOpenLiquidationBatches(['LB-0','LB-1'],'Combined','Buyer');
+  assert.equal(merged.result.lines.length,2);
+  assert.equal(merged.result.lines.reduce((sum,line)=>sum+line.weight,0),5);
+  assert.equal(merged.result.lines.reduce((sum,line)=>sum+line.cost,0),500);
+  assert.equal(merged.stock[0].currentWeight,0);assert.equal(merged.stock[0].liquidationBatchId,undefined);
+  const completed=await api.completeBatch(merged.result.id,600);
+  assert.equal(completed.batches.length,0);assert.equal(completed.liquidations.at(-1).cost,500);
+  assert.equal(completed.stock[0].currentWeight,0);
+});
+
+test('merge refuses combined partial allocations that exceed original stock weight',async()=>{
+  const api=await loadInventoryApi(),state=stateFixture();
+  state.stock=[{id:'source',metal:'Gold',karat:'18K',status:'Liquidated',netWeight:5,currentWeight:0,cost:0}];
+  state.liquidationBatches=[0,1].map(index=>({id:'LB-'+index,name:'Partial dispatch',buyer:'Buyer',metal:'Gold',lines:[{itemId:'source',previousStatus:'Available',weight:3,cost:300,pooledAllocation:true}]}));
+  api.setState(state);const before=JSON.stringify(state);
+  assert.throws(()=>api.mergeOpenLiquidationBatches(['LB-0','LB-1'],'Combined','Buyer'),/items changed/);
+  assert.equal(JSON.stringify(state),before);
 });

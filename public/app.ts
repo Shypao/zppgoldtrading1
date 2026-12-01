@@ -3800,18 +3800,32 @@ function toggleLiquidationBatchMergeSelection(id,checked){ if(checked) liquidati
 function mergeOpenLiquidationBatches(batchIds,details){
   const ids=Array.from(new Set(batchIds||[])),batches=ids.map(id=>db.liquidationBatches.find(batch=>batch.id===id)).filter(Boolean);
   if(batches.length<2||batches.length!==ids.length) throw new Error('Select at least two open liquidation batches');
-  const lines=[],lineIds=new Set();
+  const lines=[],lineIds=new Map(),reservedWeights=new Map();
   for(const batch of batches) for(const line of batch.lines||[]){
-    if(!line.itemId||lineIds.has(line.itemId)) throw new Error('The selected batches contain a duplicate inventory item');
+    const pooled=line.pooledAllocation===true;
+    if(!line.itemId||(lineIds.has(line.itemId)&&(!pooled||lineIds.get(line.itemId)!==true))) throw new Error('The selected batches contain a duplicate inventory item');
     const item=db.stock.find(stock=>stock.id===line.itemId);
-    if(!item||item.status!=='For Liquidation'||item.liquidationBatchId!==batch.id) throw new Error('One or more selected batch items changed');
-    lineIds.add(line.itemId);lines.push(line);
+    const weight=Number(line.weight),cost=Number(line.cost),reservedWeight=(reservedWeights.get(line.itemId)||0)+weight;
+    if(!item||!Number.isFinite(weight)||weight<=0||!Number.isFinite(cost)||cost<0||(pooled
+      ? !Number.isFinite(Number(item.currentWeight))||!Number.isFinite(Number(item.netWeight))||Number(item.currentWeight)+reservedWeight>Number(item.netWeight)+Math.max(0,Number(item.inventoryWeightAdjustment||0))+0.005
+      : item.status!=='For Liquidation'||item.liquidationBatchId!==batch.id||Math.abs(Number(item.currentWeight)-weight)>.005||Math.abs(Number(item.cost)-cost)>.01)) throw new Error('One or more selected batch items changed');
+    const mergedLine={...line};
+    // Reserved weights were already deducted. Carry their pool trace forward
+    // without assigning the remaining stock to this new batch.
+    if(pooled){
+      const sourcePoolId=line.sourcePoolId||batch.poolId||item.inventoryPoolId;
+      if(sourcePoolId)mergedLine.sourcePoolId=sourcePoolId;
+      if(!mergedLine.originalSourcePoolId&&batch.originalPoolId)mergedLine.originalSourcePoolId=batch.originalPoolId;
+    }
+    lineIds.set(line.itemId,pooled);if(pooled)reservedWeights.set(line.itemId,reservedWeight);lines.push(mergedLine);
   }
   const name=String(details?.name||'').trim(),buyer=String(details?.buyer||'').trim();
   if(!name||!buyer) throw new Error('Batch name and buyer are required');
   const metals=new Set(lines.map(line=>String((db.stock.find(item=>item.id===line.itemId)||{}).metal||''))),mergedId=nextSequenceId('LB',db.liquidationBatches);
   const merged={id:mergedId,name,buyer,notes:String(details?.notes||'').trim(),metal:metals.size===1?[...metals][0]:'Mixed',lines:JSON.parse(JSON.stringify(lines)),createdAt:new Date().toISOString(),createdBy:currentUser?.displayName||''};
-  merged.lines.forEach(line=>{const item=db.stock.find(stock=>stock.id===line.itemId);item.liquidationBatchId=mergedId;});
+  merged.poolIds=Array.from(new Set(lines.map(line=>line.sourcePoolId).filter(Boolean)));
+  if(merged.poolIds.length===1&&lines.every(line=>line.sourcePoolId===merged.poolIds[0]))merged.poolId=merged.poolIds[0];
+  merged.lines.forEach(line=>{if(!line.pooledAllocation){const item=db.stock.find(stock=>stock.id===line.itemId);item.liquidationBatchId=mergedId;}});
   db.liquidationBatches=db.liquidationBatches.filter(batch=>!ids.includes(batch.id));
   db.liquidationBatches.push(merged);
   return merged;
