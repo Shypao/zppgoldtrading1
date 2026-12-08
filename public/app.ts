@@ -226,6 +226,8 @@ async function loadDB(){
 }
 
 function isAdmin(){ return currentUser?.role==='admin'; }
+function canPoolInventory(){ return isAdmin()||currentUser?.permissions?.includes('gold.pool'); }
+function poolingAccessGuard(){ if(!canPoolInventory()){ toast('Gold inventory pooling permission required'); return false; } return true; }
 function staffRateEditingUnlocked(){ return db.pricing?.staffRateEditingUnlocked===true; }
 function canEditDailyRates(){ return isAdmin()||staffRateEditingUnlocked(); }
 function canOverrideBuyingRate(){ return isAdmin()||staffRateEditingUnlocked(); }
@@ -2814,7 +2816,7 @@ function mergeInventoryPoolRecords(pools,name=''){
   return target;
 }
 function openInventoryPoolMergeModal(){
-  if(!adminEditGuard()) return;
+  if(!poolingAccessGuard()) return;
   const selection=inventoryPoolMergeSelection();
   if(!selection.valid){toast('Select at least two inventory pools to merge');return;}
   const snapshots=selection.pools.map(pool=>({pool,snapshot:inventoryPoolSnapshot(pool)}));
@@ -2903,7 +2905,7 @@ function restorePooledLiquidationLine(line){
 }
 function closeInventoryPoolModal(){ document.getElementById('inventory_pool_modal')?.remove(); }
 function openManualInventoryPoolModal(){
-  if(!adminEditGuard()) return;
+  if(!poolingAccessGuard()) return;
   const selection=inventoryPoolingSelection(),existingPool=selection.pools[0]||null;
   if(!selection.valid){toast(existingPool?'Select at least one unpooled item to add to this pool':'Select at least two unpooled items, or select one pool and more inventory');return;}
   const items=[...(existingPool?inventoryPoolItems(existingPool):[]),...selection.items];
@@ -3329,6 +3331,15 @@ async function createLiquidationBatch(){
   inventoryMoveSelection.clear(); closeLiquidationBatchSetup(); goTab('liquidation'); toast(`${prepared.length} liquidation ${prepared.length===1?'batch':'batches'} created`);
 }
 function renderInventory(){
+  if(isAdmin()||!canPoolInventory()) return renderInventoryWithAdminLayout();
+  const role=currentUser?.role;
+  currentUser={...currentUser,role:'admin'};
+  let html=renderInventoryWithAdminLayout();
+  currentUser={...currentUser,role};
+  html=html.replace(/<button[^>]+onclick="openPoolLiquidationModal\([^>]+>Liquidate<\/button>/g,'').replace(/<button[^>]+onclick="openInventoryPoolEdit\([^>]+>Edit<\/button>/g,'');
+  return html;
+}
+function renderInventoryWithAdminLayout(){
   const week=inventoryWeekRange();
   if(inventorySelectedDate!=='All'&&(inventorySelectedDate<week.start||inventorySelectedDate>week.end)) inventorySelectedDate=week.start;
   const dates=Array.from({length:7},(_,index)=>dateKeyPlusDays(week.start,index));
