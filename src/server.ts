@@ -61,48 +61,8 @@ interface CashflowAdjustment {
 }
 interface CashflowSettings { days: Record<string, CashflowDaySetting>; _storedValue?: string }
 type UserRole = 'admin' | 'staff';
-const DEFAULT_STAFF_PERMISSIONS = ['overview.view', 'gold.buy', 'gold.stock', 'gold.pool', 'gold.rates', 'gold.liquidate', 'gold.refine', 'gold.retail', 'gold.customers'];
+const DEFAULT_STAFF_PERMISSIONS = ['overview.view', 'gold.buy', 'gold.stock', 'gold.rates', 'gold.liquidate', 'gold.refine', 'gold.retail', 'gold.customers'];
 interface AuthUser { id: string; username: string; displayName: string; role: UserRole; permissions: string[] }
-
-export function canPoolInventory(user: Pick<AuthUser, 'role' | 'permissions'>): boolean {
-  return user.role === 'admin' || user.permissions.includes('gold.pool');
-}
-
-function poolSafeStockChange(candidate: LedgerRecord, original: LedgerRecord): boolean {
-  const allowed = new Set(['inventoryPoolId', 'status']);
-  const keys = new Set([...Object.keys(candidate), ...Object.keys(original)]);
-  for (const key of keys) {
-    if (allowed.has(key)) continue;
-    if (JSON.stringify(candidate[key]) !== JSON.stringify(original[key])) return false;
-  }
-  return true;
-}
-
-function poolSafeInventoryChanges(current: LedgerState, candidate: LedgerState): boolean {
-  const currentPools = new Map(current.inventoryPools.map(pool => [pool.id, pool]));
-  const candidatePools = new Map(candidate.inventoryPools.map(pool => [pool.id, pool]));
-  if (candidatePools.size < currentPools.size) return false;
-  for (const [id, pool] of currentPools) {
-    const next = candidatePools.get(id);
-    if (!next) return false;
-    const previousIds = new Set(Array.isArray(pool.itemIds) ? pool.itemIds.map(String) : []);
-    const nextIds = new Set(Array.isArray(next.itemIds) ? next.itemIds.map(String) : []);
-    for (const itemId of previousIds) if (!nextIds.has(itemId)) return false;
-    const protectedKeys = ['id', 'itemIds', 'originalItems', 'originalWeight', 'originalCost', 'metal', 'karat', 'status', 'remainingWeight', 'remainingCost', 'updatedAt'];
-    for (const key of Object.keys(next)) {
-      if (protectedKeys.includes(key)) continue;
-      if (JSON.stringify(next[key]) !== JSON.stringify(pool[key])) return false;
-    }
-  }
-  const poolIds = new Set<string>();
-  for (const pool of candidate.inventoryPools) {
-    const itemIds = Array.isArray(pool.itemIds) ? pool.itemIds.map(String) : [];
-    if (!itemIds.length || itemIds.some(id => poolIds.has(id))) return false;
-    itemIds.forEach(id => poolIds.add(id));
-    if (itemIds.some(id => !candidate.stock.some(item => item.id === id))) return false;
-  }
-  return candidate.stock.every(item => !item.inventoryPoolId || poolIds.has(String(item.inventoryPoolId)));
-}
 
 const PUBLIC_GRADE_META: Record<string, Array<{ key: string; label: string }>> = {
   Gold: ['24K','23K','22K','21K','20K','18K','18K-BUO','17K','16K','14K','12K','10K','9K','8K','5K','98%','73%'].map(key => ({ key, label: key === '18K-BUO' ? '18K-Buo' : key })),
@@ -430,21 +390,14 @@ async function saveStaffAdditions(candidate: LedgerState, user: AuthUser): Promi
   for (const metal of Object.keys(permittedGrades)) nextPricing[metal].overrides = requestedOverrides[metal];
   const currentCustomers = new Map(current.customers.map(record => [record.id, record]));
   const currentStock = new Map(current.stock.map(record => [record.id, record]));
-  const poolingAllowed = canPoolInventory(user);
   if (current.customers.some(record => !candidate.customers.some(item => item.id === record.id && unchangedRecord(item, record))) ||
-      current.stock.some(record => !candidate.stock.some(item => item.id === record.id && (unchangedRecord(item, record) || (poolingAllowed && poolSafeStockChange(item, record)))))) {
+      current.stock.some(record => !candidate.stock.some(item => item.id === record.id && unchangedRecord(item, record)))) {
     throw new Error('Staff cannot edit or remove existing records');
-  }
-  if (poolingAllowed && !poolSafeInventoryChanges(current, candidate)) {
-    throw new Error('Staff pooling may only create a pool or add unpooled inventory to an existing pool');
   }
   const newCustomers = candidate.customers.filter(record => !currentCustomers.has(record.id));
   // Staff names are audit data, not user-editable purchase fields. Always
   // stamp newly created inventory with the authenticated account name.
   const newStock = candidate.stock.filter(record => !currentStock.has(record.id));
-  if (!user.permissions.includes('gold.buy') && (newCustomers.length || newStock.length)) {
-    throw new Error('This account may pool inventory but may not record purchases');
-  }
   newStock.forEach(record => { record.staff = user.displayName; });
   const staffRateOverridesUnlocked = currentPricing.staffRateEditingUnlocked === true;
   const knownCustomerIds = new Set([...current.customers, ...newCustomers].map(record => record.id));

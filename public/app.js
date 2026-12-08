@@ -301,8 +301,6 @@ async function loadDB() {
     boot();
 }
 function isAdmin() { return currentUser?.role === 'admin'; }
-function canPoolInventory() { return isAdmin() || currentUser?.permissions?.includes('gold.pool'); }
-function poolingAccessGuard() { if (!canPoolInventory()) { toast('Gold inventory pooling permission required'); return false; } return true; }
 function staffRateEditingUnlocked() { return db.pricing?.staffRateEditingUnlocked === true; }
 function canEditDailyRates() { return isAdmin() || staffRateEditingUnlocked(); }
 function canOverrideBuyingRate() { return isAdmin() || staffRateEditingUnlocked(); }
@@ -3650,7 +3648,7 @@ function mergeInventoryPoolRecords(pools, name = '') {
     return target;
 }
 function openInventoryPoolMergeModal() {
-    if (!poolingAccessGuard())
+    if (!adminEditGuard())
         return;
     const selection = inventoryPoolMergeSelection();
     if (!selection.valid) {
@@ -3785,7 +3783,7 @@ function restorePooledLiquidationLine(line) {
 }
 function closeInventoryPoolModal() { document.getElementById('inventory_pool_modal')?.remove(); }
 function openManualInventoryPoolModal() {
-    if (!poolingAccessGuard())
+    if (!adminEditGuard())
         return;
     const selection = inventoryPoolingSelection(), existingPool = selection.pools[0] || null;
     if (!selection.valid) {
@@ -4474,16 +4472,6 @@ async function createLiquidationBatch() {
     toast(`${prepared.length} liquidation ${prepared.length === 1 ? 'batch' : 'batches'} created`);
 }
 function renderInventory() {
-    if (isAdmin() || !canPoolInventory())
-        return renderInventoryWithAdminLayout();
-    const role = currentUser?.role;
-    currentUser = { ...currentUser, role: 'admin' };
-    let html = renderInventoryWithAdminLayout();
-    currentUser = { ...currentUser, role };
-    html = html.replace(/<button[^>]+onclick="openPoolLiquidationModal\([^>]+>Liquidate<\/button>/g, '').replace(/<button[^>]+onclick="openInventoryPoolEdit\([^>]+>Edit<\/button>/g, '');
-    return html;
-}
-function renderInventoryWithAdminLayout() {
     const week = inventoryWeekRange();
     if (inventorySelectedDate !== 'All' && (inventorySelectedDate < week.start || inventorySelectedDate > week.end))
         inventorySelectedDate = week.start;
