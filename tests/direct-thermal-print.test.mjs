@@ -20,7 +20,7 @@ async function harness({android=true,method='browser',saved='browser'}={}){
     db:{stock:items},val:id=>values[id]||'',roundMoney:value=>Math.round(value*100)/100,fmtDate:value=>value,todayStr:()=> '2026-11-07',
     gradeLabel:(_metal,karat)=>karat,esc:value=>String(value),toast:value=>calls.push(value),
   });
-  vm.runInContext(code+'\nglobalThis.api={androidThermalPrinting,openPurchaseReceipt,purchaseReceiptRecords,openPurchaseItemReceipt,closePurchaseReceipt,purchaseReceiptMarkup,purchaseReceiptEscPos,thermalReceiptText,setReceiptPrintMethod,receiptPrintMethod,printPurchaseReceipt,openPurchaseReceipt,printThermalTestReceipt};',context);
+  vm.runInContext(code+'\nglobalThis.api={openPurchaseReceipt,purchaseReceiptRecords,openPurchaseItemReceipt,closePurchaseReceipt,purchaseReceiptMarkup,purchaseReceiptEscPos,thermalReceiptText,setReceiptPrintMethod,receiptPrintMethod,printPurchaseReceipt,openPurchaseReceipt,printThermalTestReceipt};',context);
   return {api:context.api,context,calls,items,appended,storage};
 }
 
@@ -49,10 +49,10 @@ test('Android direct mode launches a raw base64 intent without a browser print p
   assert.match(h.calls[0],/Sent to RawBT/);assert.doesNotMatch(h.calls[0],/successfully printed/i);
 });
 
-test('manual browser fallback never launches the direct bridge and desktop ignores saved Android mode',async()=>{
+test('explicit browser fallback never launches the direct bridge on any device',async()=>{
   for(const android of [true,false]){
     const h=await harness({android,method:'rawbt',saved:'rawbt'});
-    h.api.printPurchaseReceipt('buy-test',android?'browser':null);
+    h.api.printPurchaseReceipt('buy-test','browser');
     assert.deepEqual(Array.from(h.calls[0]),['/receipt-print.html','_blank']);
     assert.equal(h.context.window.location.href,'');
   }
@@ -132,15 +132,22 @@ test('full seller receipt includes every selected transaction and metal but excl
 });
 
 
-test('RawBT setup remains available for Android tablets in desktop-site mode without changing desktop defaults',async()=>{
-  const h=await harness({android:false});
-  h.context.navigator={userAgent:'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',maxTouchPoints:10};
-  assert.equal(h.api.androidThermalPrinting(),true);
-  assert.equal(h.api.receiptPrintMethod(),'browser','bridge is opt-in per device');
-  h.api.openPurchaseReceipt('buy-test');assert.match(h.appended.at(-1).innerHTML,/Direct thermal \(RawBT app\)/);
-  h.api.setReceiptPrintMethod('rawbt');assert.equal(h.api.receiptPrintMethod(),'rawbt');
-  h.context.navigator.maxTouchPoints=0;assert.equal(h.api.androidThermalPrinting(),false);
-  h.context.navigator={userAgent:'Windows Chrome/130.0.0.0',maxTouchPoints:10};assert.equal(h.api.androidThermalPrinting(),false);
-  h.context.navigator={userAgent:'Mozilla/5.0 (X11; CrOS x86_64) Chrome/130.0.0.0',maxTouchPoints:10};assert.equal(h.api.androidThermalPrinting(),false);
-  h.context.navigator={userAgent:'Desktop identity',userAgentData:{platform:'Android'},maxTouchPoints:0};assert.equal(h.api.androidThermalPrinting(),true);
+test('every receipt exposes manual RawBT selection even when the tablet hides its Android identity',async()=>{
+  for(const role of ['admin','staff']){
+    for(const navigator of [{userAgent:'Desktop identity'}, {userAgent:'Windows Chrome',maxTouchPoints:0}, {userAgent:'Android POCO Chrome'}]){
+      const h=await harness({android:false});
+      h.context.navigator=navigator;
+      h.context.currentUser={role,displayName:'Receipt staff'};
+      assert.equal(h.api.receiptPrintMethod(),'browser','new devices default to browser printing');
+      h.api.openPurchaseReceipt('buy-test');
+      assert.match(h.appended.at(-1).innerHTML,/Print method on this device/);
+      assert.match(h.appended.at(-1).innerHTML,/Direct thermal \(RawBT app\)/);
+      h.api.setReceiptPrintMethod('rawbt');
+      assert.equal(h.api.receiptPrintMethod(),'rawbt','explicit choice is remembered without platform detection');
+      h.api.printPurchaseReceipt('buy-test','rawbt');
+      assert.match(h.context.window.location.href,/^intent:base64,/);
+      assert.equal(h.calls.filter(Array.isArray).length,0,'RawBT choice must never silently fall back to browser');
+      h.api.setReceiptPrintMethod('browser');assert.equal(h.api.receiptPrintMethod(),'browser');
+    }
+  }
 });

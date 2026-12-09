@@ -2131,22 +2131,11 @@ function setReceiptPaperSize(value){
   receipt?.classList.toggle('paper-80',String(value)==='80');
   try{localStorage.setItem('thermalReceiptPaperWidth',String(value)==='80'?'80':'58');}catch{}
 }
-function androidThermalPrinting(){
-  if(typeof navigator==='undefined')return false;
-  const agent=navigator.userAgent||'';
-  const platform=(navigator as Navigator & {userAgentData?:{platform?:string}}).userAgentData?.platform||'';
-  if(/Android/i.test(agent)||platform==='Android')return true;
-  // Chrome's desktop-site mode on Android tablets can report desktop Linux.
-  // This touch-Linux fallback only exposes an opt-in bridge; browser printing
-  // remains the default. Do not infer Android for Windows, macOS or ChromeOS.
-  return /X11; Linux/i.test(agent)&&/Chrome\//i.test(agent)&&!/CrOS/i.test(agent)&&Number(navigator.maxTouchPoints)>1;
-}
 function receiptPrintMethod(){
-  if(!androidThermalPrinting())return 'browser';
   try{return localStorage.getItem('thermalReceiptPrintMethod')==='rawbt'?'rawbt':'browser';}catch{return 'browser';}
 }
 function setReceiptPrintMethod(value){
-  const method=androidThermalPrinting()&&value==='rawbt'?'rawbt':'browser';
+  const method=value==='rawbt'?'rawbt':'browser';
   try{localStorage.setItem('thermalReceiptPrintMethod',method);}catch{}
   document.getElementById('receipt_direct_help')?.classList.toggle('is-hidden',method!=='rawbt');
 }
@@ -2198,7 +2187,6 @@ function purchaseReceiptEscPos(items,paperWidth=58){
   return bytes;
 }
 function sendDirectThermalReceipt(items,paperWidth){
-  if(!androidThermalPrinting()){toast('Direct thermal printing needs Android and RawBT. Use Browser print on this device.');return;}
   try{
     const data=btoa(purchaseReceiptEscPos(items,paperWidth));
     // Official RawBT intent format. Printing is a deliberate user click; no
@@ -2232,8 +2220,8 @@ function openPurchaseReceipt(batchId,itemIds=null){
     <div class="summary-modal-head"><div><div class="eyebrow">Thermal receipt preview</div><h2 id="receipt_preview_title">Buying receipt</h2></div><button class="modal-close" onclick="closePurchaseReceipt()" aria-label="Close">×</button></div>
     <div class="receipt-preview-stage"><div class="thermal-receipt ${savedPaperWidth==='80'?'paper-80':''}" id="receipt_preview_paper">${purchaseReceiptMarkup(items)}</div></div>
     <div class="receipt-preview-controls"><div class="field"><label for="receipt_paper_size">Thermal paper width</label><select id="receipt_paper_size" onchange="setReceiptPaperSize(this.value)"><option value="58" ${savedPaperWidth==='58'?'selected':''}>58 mm</option><option value="80" ${savedPaperWidth==='80'?'selected':''}>80 mm</option></select><span class="form-note">Choose the same paper width in the printer settings.</span></div>
-    ${androidThermalPrinting()?`<div class="field"><label for="receipt_print_method">Print method on this device</label><select id="receipt_print_method" onchange="setReceiptPrintMethod(this.value)"><option value="browser" ${receiptPrintMethod()==='browser'?'selected':''}>Browser print</option><option value="rawbt" ${receiptPrintMethod()==='rawbt'?'selected':''}>Direct thermal (RawBT app)</option></select></div><div id="receipt_direct_help" class="form-note ${receiptPrintMethod()==='rawbt'?'':'is-hidden'}"><p>Set up RawBT once: select your printer connection and matching 58/80 mm paper. Turn off its preview for direct printing. The selected RawBT printer receives this receipt.</p><p><a href="https://play.google.com/store/apps/details?id=ru.a402d.rawbtprinter" target="_blank" rel="noopener noreferrer">Get RawBT from Google Play</a> · <button type="button" class="btn secondary small" onclick="printThermalTestReceipt()">Test printer</button></p><p>If nothing prints, check RawBT before retrying. Use Browser print below as a fallback.</p></div>`:''}
-    <div class="form-actions"><button class="btn secondary" onclick="closePurchaseReceipt()">Close</button>${androidThermalPrinting()?`<button class="btn secondary" onclick="printPurchaseReceipt('${batchId}','browser')">Browser print</button>`:''}<button class="btn" onclick="printPurchaseReceipt('${batchId}')">Print receipt</button></div></div>
+    <div class="field"><label for="receipt_print_method">Print method on this device</label><select id="receipt_print_method" onchange="setReceiptPrintMethod(this.value)"><option value="browser" ${receiptPrintMethod()==='browser'?'selected':''}>Browser print</option><option value="rawbt" ${receiptPrintMethod()==='rawbt'?'selected':''}>Direct thermal (RawBT app)</option></select></div><div id="receipt_direct_help" class="form-note ${receiptPrintMethod()==='rawbt'?'':'is-hidden'}"><p>Requires Android with the RawBT app installed. Set up RawBT once: select your printer connection and matching 58/80 mm paper. Turn off its preview for direct printing. The selected RawBT printer receives this receipt.</p><p><a href="https://play.google.com/store/apps/details?id=ru.a402d.rawbtprinter" target="_blank" rel="noopener noreferrer">Get RawBT from Google Play</a> · <button type="button" class="btn secondary small" onclick="printThermalTestReceipt()">Test printer</button></p><p>If nothing prints, check RawBT before retrying. Use Browser print below as a fallback.</p></div>
+    <div class="form-actions"><button class="btn secondary" onclick="closePurchaseReceipt()">Close</button><button class="btn secondary" onclick="printPurchaseReceipt('${batchId}','browser')">Browser print</button><button class="btn" onclick="printPurchaseReceipt('${batchId}')">Print receipt</button></div></div>
   </div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closePurchaseReceipt();});
   document.body.appendChild(modal);
@@ -2286,7 +2274,7 @@ function printPurchaseReceipt(batchId,method=null){
   if(!items.length){ toast('Receipt record not found'); return; }
   const paperWidth=Number(val('receipt_paper_size'))===80?80:58;
   const selectedMethod=method||val('receipt_print_method')||receiptPrintMethod();
-  if(selectedMethod==='rawbt'&&androidThermalPrinting())return sendDirectThermalReceipt(items,paperWidth);
+  if(selectedMethod==='rawbt')return sendDirectThermalReceipt(items,paperWidth);
   return openThermalReceiptPrintPage(items,paperWidth);
 }
 
