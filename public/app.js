@@ -2766,7 +2766,18 @@ function setReceiptPaperSize(value) {
     }
     catch { }
 }
-function androidThermalPrinting() { return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || ''); }
+function androidThermalPrinting() {
+    if (typeof navigator === 'undefined')
+        return false;
+    const agent = navigator.userAgent || '';
+    const platform = navigator.userAgentData?.platform || '';
+    if (/Android/i.test(agent) || platform === 'Android')
+        return true;
+    // Chrome's desktop-site mode on Android tablets can report desktop Linux.
+    // This touch-Linux fallback only exposes an opt-in bridge; browser printing
+    // remains the default. Do not infer Android for Windows, macOS or ChromeOS.
+    return /X11; Linux/i.test(agent) && /Chrome\//i.test(agent) && !/CrOS/i.test(agent) && Number(navigator.maxTouchPoints) > 1;
+}
 function receiptPrintMethod() {
     if (!androidThermalPrinting())
         return 'browser';

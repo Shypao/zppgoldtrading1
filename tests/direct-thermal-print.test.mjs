@@ -20,7 +20,7 @@ async function harness({android=true,method='browser',saved='browser'}={}){
     db:{stock:items},val:id=>values[id]||'',roundMoney:value=>Math.round(value*100)/100,fmtDate:value=>value,todayStr:()=> '2026-11-07',
     gradeLabel:(_metal,karat)=>karat,esc:value=>String(value),toast:value=>calls.push(value),
   });
-  vm.runInContext(code+'\nglobalThis.api={openPurchaseReceipt,purchaseReceiptRecords,openPurchaseItemReceipt,closePurchaseReceipt,purchaseReceiptMarkup,purchaseReceiptEscPos,thermalReceiptText,setReceiptPrintMethod,receiptPrintMethod,printPurchaseReceipt,openPurchaseReceipt,printThermalTestReceipt};',context);
+  vm.runInContext(code+'\nglobalThis.api={androidThermalPrinting,openPurchaseReceipt,purchaseReceiptRecords,openPurchaseItemReceipt,closePurchaseReceipt,purchaseReceiptMarkup,purchaseReceiptEscPos,thermalReceiptText,setReceiptPrintMethod,receiptPrintMethod,printPurchaseReceipt,openPurchaseReceipt,printThermalTestReceipt};',context);
   return {api:context.api,context,calls,items,appended,storage};
 }
 
@@ -129,4 +129,18 @@ test('full seller receipt includes every selected transaction and metal but excl
   const bytes=Buffer.from(h.context.window.location.href.split(',')[1].split('#')[0],'base64').toString('binary');
   assert.match(bytes,/Gold 22K/);assert.match(bytes,/Gold 21K/);assert.match(bytes,/Silver 925/);
   assert.match(bytes,/329,717/);assert.doesNotMatch(bytes,/Platinum|99,999/);
+});
+
+
+test('RawBT setup remains available for Android tablets in desktop-site mode without changing desktop defaults',async()=>{
+  const h=await harness({android:false});
+  h.context.navigator={userAgent:'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',maxTouchPoints:10};
+  assert.equal(h.api.androidThermalPrinting(),true);
+  assert.equal(h.api.receiptPrintMethod(),'browser','bridge is opt-in per device');
+  h.api.openPurchaseReceipt('buy-test');assert.match(h.appended.at(-1).innerHTML,/Direct thermal \(RawBT app\)/);
+  h.api.setReceiptPrintMethod('rawbt');assert.equal(h.api.receiptPrintMethod(),'rawbt');
+  h.context.navigator.maxTouchPoints=0;assert.equal(h.api.androidThermalPrinting(),false);
+  h.context.navigator={userAgent:'Windows Chrome/130.0.0.0',maxTouchPoints:10};assert.equal(h.api.androidThermalPrinting(),false);
+  h.context.navigator={userAgent:'Mozilla/5.0 (X11; CrOS x86_64) Chrome/130.0.0.0',maxTouchPoints:10};assert.equal(h.api.androidThermalPrinting(),false);
+  h.context.navigator={userAgent:'Desktop identity',userAgentData:{platform:'Android'},maxTouchPoints:0};assert.equal(h.api.androidThermalPrinting(),true);
 });
