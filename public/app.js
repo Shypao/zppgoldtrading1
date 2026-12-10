@@ -2389,7 +2389,7 @@ function renderBuying() {
     const rateOverridden = Boolean(rateObj && savedRateOverride && rate !== systemRate);
     const suggested = roundPeso(net * rate);
     return `
-  <div id="buying_cashflow_card">${cashflowCardMarkup()}</div>
+  <div id="buying_cashflow_card" hidden>${cashflowCardMarkup()}</div>
   <section class="block buying-workflow">
     <div class="buying-step" id="buying_customer_step">
       <div class="step-number">1</div>
