@@ -46,7 +46,10 @@ function fmtWeight(n){ return (Number(n)||0).toFixed(2) + ' g'; }
 function roundMoney(n){ return Math.round((Number(n)+Number.EPSILON)*100)/100; }
 function roundPeso(n){ return Math.round(Number(n)||0); }
 function roundWeight(n){ return Math.round((Number(n)+Number.EPSILON)*100)/100; }
-function fmtDate(d){ if(!d) return '—'; const dt=new Date(d+'T00:00:00'); return dt.toLocaleDateString('en-PH',{year:'numeric',month:'short',day:'2-digit'}); }
+const shortDateFormat=new Intl.DateTimeFormat('en-PH',{year:'numeric',month:'short',day:'2-digit'});
+const dateTimeFormat=new Intl.DateTimeFormat('en-PH',{dateStyle:'medium',timeStyle:'short'});
+function fmtDate(d){ if(!d) return '—'; const dt=new Date(d+'T00:00:00'); return Number.isNaN(dt.getTime())?'Invalid Date':shortDateFormat.format(dt); }
+function fmtDateTime(value){const date=new Date(value);return Number.isNaN(date.getTime())?'Invalid Date':dateTimeFormat.format(date);}
 function esc(s){ return (s==null?'':String(s)).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function parseMoneyEntry(value){ return Number(String(value??'').replace(/,/g,''))||0; }
 function moneyEntryValue(value){
@@ -3080,6 +3083,10 @@ async function saveLiquidationTransfer(before){
     if(!response.ok)throw new Error(result?.error||'Could not confirm the transfer. Refresh before trying again.');
     if(!Number.isInteger(result?.revision))throw new Error('Could not confirm the transfer. Refresh before trying again.');
     db._revision=Math.max(Number(db._revision||0),result.revision);
+    // Open the page containing the saved batch, including additions to older batches.
+    const targetId=changes.liquidationBatches[0]?.id;
+    const batchIndex=db.liquidationBatches.slice().sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).findIndex(batch=>batch.id===targetId);
+    liquidationBatchPage=Math.max(1,Math.floor(batchIndex/LIQUIDATION_PAGE_SIZE)+1);
     if(progress){progress.confirmedAt=Date.now();progress.metrics.outcome='completed';}
     setLiquidationTransferPhase('Opening Liquidation…');return true;
   }catch(error){console.error('Liquidation transfer save failed',error);toast(error.message||'Could not save the transfer.');return false;}
@@ -3927,6 +3934,27 @@ async function deleteInventoryRecord(){
 /* ============================= LIQUIDATION ============================= */
 // Batch details are collapsed on first view.  This keeps the liquidation page
 // compact while still letting a user expand exactly the batch they need.
+// Bound the initial DOM work on tablets; totals still cover every open batch.
+const LIQUIDATION_PAGE_SIZE=10;
+let liquidationBatchPage=1;
+let liquidationPaymentPage=1;
+function liquidationPageWindow(kind,records){
+  const pages=Math.max(1,Math.ceil(records.length/LIQUIDATION_PAGE_SIZE));
+  const requested=kind==='batches'?liquidationBatchPage:liquidationPaymentPage;
+  const page=Math.max(1,Math.min(pages,requested));
+  if(kind==='batches')liquidationBatchPage=page;else liquidationPaymentPage=page;
+  return {page,pages,total:records.length,records:records.slice((page-1)*LIQUIDATION_PAGE_SIZE,page*LIQUIDATION_PAGE_SIZE)};
+}
+function liquidationPageControls(kind,window){
+  if(window.pages<=1)return '';
+  return `<div class="cashflow-pagination liquidation-pagination" role="navigation" aria-label="${kind==='batches'?'Open batches':'Awaiting payment'} pages"><span>Page ${window.page} of ${window.pages} · ${window.total} ${kind==='batches'?'batches':'sales'}</span><div><button type="button" class="btn secondary small" onclick="changeLiquidationPage('${kind}',-1)" ${window.page<=1?'disabled':''}>Previous</button><button type="button" class="btn secondary small" onclick="changeLiquidationPage('${kind}',1)" ${window.page>=window.pages?'disabled':''}>Next</button></div></div>`;
+}
+function changeLiquidationPage(kind,delta){
+  if(kind!=='batches'&&kind!=='payments')return;
+  if(kind==='batches')liquidationBatchPage+=delta;else liquidationPaymentPage+=delta;
+  render();
+  document.getElementById(kind==='batches'?'liquidation_open_batches':'liquidation_pending_payments')?.scrollIntoView?.({block:'start'});
+}
 const expandedLiquidationBatches=new Set();
 const liquidationBatchMergeSelection=new Set();
 let liquidationBatchMergeBusy=false;
@@ -4080,24 +4108,27 @@ async function markLiquidationPaid(id){
 function renderPendingLiquidationPayments(stockById=new Map(db.stock.map(item=>[item.id,item])),renderContext=null){
   const pending=db.liquidations.filter(record=>['Pending','Partially Paid'].includes(record.paymentStatus)).slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
   if(!pending.length) return '';
-  return `<section class="block"><h2 class="block-title">Awaiting payment</h2><p class="form-note">These sales are recorded. They stay here until payment is marked Paid.</p>${pending.map(record=>`<section class="liquidation-pending-payment"><div class="batch-head"><div><h3>${esc(liquidationDisplayId(record.id))} · ${esc(record.batchName||record.metal)}</h3><p>${esc(record.buyer)} · ${fmtDate(record.date)} · <strong>${esc(record.paymentStatus)}</strong></p></div><div class="form-actions"><button class="btn secondary small" onclick="openLiquidationDetails('${esc(record.id)}')">Details</button>${isAdmin()?`<button class="btn secondary small" onclick="openLiquidationEdit('${esc(record.id)}')">Edit payment</button><button class="btn small" onclick="markLiquidationPaid('${esc(record.id)}')" ${liquidationPaymentBusy.has(record.id)?'disabled':''}>Mark as Paid</button>`:''}</div></div><div class="move-confirmation-summary"><div><span>Items</span><strong>${liquidationItemCount(record,stockById,renderContext)}</strong></div><div><span>Weight</span><strong>${fmtWeight(record.releasedWeight)}</strong></div><div><span>Total sold</span><strong>${fmtMoney(record.proceeds)}</strong></div><div><span>Inventory cost</span><strong>${fmtMoney(record.cost)}</strong></div></div></section>`).join('')}</section>`;
+  const window=liquidationPageWindow('payments',pending);
+  return `<section id="liquidation_pending_payments" class="block"><h2 class="block-title">Awaiting payment</h2><p class="form-note">These sales are recorded. They stay here until payment is marked Paid.</p>${liquidationPageControls('payments',window)}${window.records.map(record=>`<section class="liquidation-pending-payment"><div class="batch-head"><div><h3>${esc(liquidationDisplayId(record.id))} · ${esc(record.batchName||record.metal)}</h3><p>${esc(record.buyer)} · ${fmtDate(record.date)} · <strong>${esc(record.paymentStatus)}</strong></p></div><div class="form-actions"><button class="btn secondary small" onclick="openLiquidationDetails('${esc(record.id)}')">Details</button>${isAdmin()?`<button class="btn secondary small" onclick="openLiquidationEdit('${esc(record.id)}')">Edit payment</button><button class="btn small" onclick="markLiquidationPaid('${esc(record.id)}')" ${liquidationPaymentBusy.has(record.id)?'disabled':''}>Mark as Paid</button>`:''}</div></div><div class="move-confirmation-summary"><div><span>Items</span><strong>${liquidationItemCount(record,stockById,renderContext)}</strong></div><div><span>Weight</span><strong>${fmtWeight(record.releasedWeight)}</strong></div><div><span>Total sold</span><strong>${fmtMoney(record.proceeds)}</strong></div><div><span>Inventory cost</span><strong>${fmtMoney(record.cost)}</strong></div></div></section>`).join('')}${liquidationPageControls('payments',window)}</section>`;
 }
 function renderLiquidation(){
   const stockById=new Map(db.stock.map(item=>[item.id,item]));
   // Reuse derived rows only within this render so later transfers and edits stay current.
   const renderContext={displayLines:new WeakMap(),karatTotals:new WeakMap()};
   const batches=db.liquidationBatches.slice().sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
+  const window=liquidationPageWindow('batches',batches);
   const allLines=batches.flatMap(batch=>liquidationDisplayLines(batch,stockById,renderContext));
   const totalWeight=allLines.reduce((sum,line)=>sum+Number(line.weight||0),0),totalCost=allLines.reduce((sum,line)=>sum+Number(line.cost||0),0);
-  return `<section class="block liquidation-overview">
+  return `<section id="liquidation_open_batches" class="block liquidation-overview">
     <div class="batch-head"><div><p class="eyebrow">Off-hand stock committed to buyers</p><h2 class="block-title">Open liquidation batches</h2><p class="form-note">These items are excluded from Current Inventory until the batch is sold or returned.</p></div><div class="form-actions"><button class="btn secondary" onclick="openLiquidationBatchMerge()" ${liquidationBatchMergeSelection.size>=2?'':'disabled'}>Merge selected</button><button class="btn" onclick="goTab('inventory')">Create batch from Inventory</button></div></div>
     <div class="liquidation-compact-overview"><span><small>Open batches</small><strong>${batches.length}</strong></span><span><small>Items in transit</small><strong>${allLines.length}</strong></span><span><small>Total weight</small><strong>${fmtWeight(totalWeight)}</strong></span><span><small>Total carrying cost</small><strong>${fmtMoney(totalCost)}</strong></span></div>
   </section>
-  ${batches.map(batch=>{
+  ${liquidationPageControls('batches',window)}
+  ${window.records.map(batch=>{
     const lines=liquidationDisplayLines(batch,stockById,renderContext),cost=lines.reduce((sum,line)=>sum+Number(line.cost||0),0),weight=lines.reduce((sum,line)=>sum+Number(line.weight||0),0);
     const minimized=!expandedLiquidationBatches.has(batch.id),batchGradeBadges=liquidationBatchGradeBadges(batch,stockById),karatTotals=liquidationBatchKaratTotals(batch,stockById,renderContext),displayName=liquidationBatchDisplayName(batch);
     return `<section class="block liquidation-batch-card ${minimized?'is-minimized':''}">
-      <div class="batch-head liquidation-batch-head"><div><div class="liquidation-batch-identity"><label class="liquidation-batch-select"><input type="checkbox" onchange="toggleLiquidationBatchMergeSelection('${esc(batch.id)}',this.checked)" ${liquidationBatchMergeSelection.has(batch.id)?'checked':''}> <span>Select batch</span></label><p class="eyebrow">${esc(batch.id)} · ${esc(batch.metal)}</p>${batchGradeBadges}</div>${displayName?`<h2 class="block-title">${esc(displayName)}</h2>`:''}<p class="liquidation-batch-buyer"><span>Assigned buyer</span><strong>${esc(batch.buyer||'—')}</strong>${batch.createdAt?`<small>· Created ${new Date(batch.createdAt).toLocaleString('en-PH',{dateStyle:'medium',timeStyle:'short'})}</small>`:''}</p>${batch.notes?`<p class="liquidation-batch-comment"><strong>Comment:</strong> ${esc(batch.notes)}</p>`:''}</div><div class="form-actions"><button class="btn secondary small" onclick="toggleLiquidationBatchMinimized('${batch.id}')" aria-expanded="${minimized?'false':'true'}">${minimized?'Expand':'Minimize'}</button><button class="btn secondary small" onclick="openLiquidationBatchEdit('${batch.id}')">Edit batch</button><button class="btn secondary small" onclick="returnLiquidationBatch('${batch.id}')">Return to Inventory</button><button class="btn small" onclick="openCompleteLiquidationBatch('${batch.id}')">Record sale</button></div></div>
+      <div class="batch-head liquidation-batch-head"><div><div class="liquidation-batch-identity"><label class="liquidation-batch-select"><input type="checkbox" onchange="toggleLiquidationBatchMergeSelection('${esc(batch.id)}',this.checked)" ${liquidationBatchMergeSelection.has(batch.id)?'checked':''}> <span>Select batch</span></label><p class="eyebrow">${esc(batch.id)} · ${esc(batch.metal)}</p>${batchGradeBadges}</div>${displayName?`<h2 class="block-title">${esc(displayName)}</h2>`:''}<p class="liquidation-batch-buyer"><span>Assigned buyer</span><strong>${esc(batch.buyer||'—')}</strong>${batch.createdAt?`<small>· Created ${fmtDateTime(batch.createdAt)}</small>`:''}</p>${batch.notes?`<p class="liquidation-batch-comment"><strong>Comment:</strong> ${esc(batch.notes)}</p>`:''}</div><div class="form-actions"><button class="btn secondary small" onclick="toggleLiquidationBatchMinimized('${batch.id}')" aria-expanded="${minimized?'false':'true'}">${minimized?'Expand':'Minimize'}</button><button class="btn secondary small" onclick="openLiquidationBatchEdit('${batch.id}')">Edit batch</button><button class="btn secondary small" onclick="returnLiquidationBatch('${batch.id}')">Return to Inventory</button><button class="btn small" onclick="openCompleteLiquidationBatch('${batch.id}')">Record sale</button></div></div>
       <div class="liquidation-batch-compact-summary"><span><small>Items</small><strong><button type="button" class="link-button" onclick="openLiquidationItemBreakdown('${esc(batch.id)}')" aria-label="Verify weights of ${lines.length} items in ${esc(batch.id)}">${lines.length}</button></strong></span><div class="liquidation-weight-cell"><small>Total weight</small><details class="liquidation-weight-breakdown"><summary aria-label="View weight by metal and karat for ${esc(batch.id)}">${fmtWeight(weight)}</summary><div class="liquidation-metal-weights">${liquidationBatchWeightOptions(batch,stockById,renderContext)}</div></details></div><span><small>Total inventory cost</small><strong>${fmtMoney(cost)}</strong></span></div>
       ${lines.length===1&&lines[0].displayPoolId?'':`<div class="liquidation-batch-karat-totals"><h3>Totals per karat / purity</h3><div class="table-wrap"><table><thead><tr><th>Metal</th><th>Karat / purity</th><th class="num-head">Items</th><th class="num-head">Total weight</th><th class="num-head">Total cost</th></tr></thead><tbody>${karatTotals.map(entry=>`<tr><td><span class="metal-tag ${String(entry.metal).toLowerCase()}">${esc(entry.metal)}</span></td><td><strong>${esc(entry.grade)}</strong></td><td class="num"><button type="button" class="link-button" onclick="openLiquidationItemBreakdown('${esc(batch.id)}','${esc(entry.metal)}','${esc(entry.key)}')" aria-label="Verify ${entry.items} ${esc(entry.metal)} ${esc(entry.grade)} items">${entry.items}</button></td><td class="num"><strong>${fmtWeight(entry.weight)}</strong></td><td class="num"><strong>${fmtMoney(entry.cost)}</strong></td></tr>`).join('')}</tbody></table></div></div>`}
       ${minimized?'':`
@@ -4107,7 +4138,7 @@ function renderLiquidation(){
       }).join('')}</tbody><tfoot><tr><th colspan="4">Batch subtotal · ${lines.length} item${lines.length===1?'':'s'}</th><th class="num">${fmtWeight(weight)}</th><th class="num">${fmtMoney(cost)}</th></tr></tfoot></table></div>
       `}
     </section>`;
-  }).join('')||`<section class="block"><div class="empty-note">No items are currently marked For Liquidation.<div class="form-actions" style="justify-content:center;"><button class="btn" onclick="goTab('inventory')">Open Current Inventory</button></div></div></section>`}${renderPendingLiquidationPayments(stockById,renderContext)}`;
+  }).join('')||`<section class="block"><div class="empty-note">No items are currently marked For Liquidation.<div class="form-actions" style="justify-content:center;"><button class="btn" onclick="goTab('inventory')">Open Current Inventory</button></div></div></section>`}${liquidationPageControls('batches',window)}${renderPendingLiquidationPayments(stockById,renderContext)}`;
 }
 function liquidationAmountLabel(record){
   const amounts=new Map();

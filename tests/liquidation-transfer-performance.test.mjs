@@ -14,7 +14,8 @@ async function harness({ok=true,slow=false}={}){
  globalThis.api={
  async move(){const before=snapshotLiquidationTransfer(['old-4999'],[],[]);db.stock[4999].status='For Liquidation';db.stock[4999].liquidationBatchId='LB-1';db.liquidationBatches.push({id:'LB-1',name:'New batch',buyer:'Buyer',metal:'Gold',lines:[{itemId:'old-4999',weight:1,cost:100}]});
  const saved=await saveLiquidationTransfer(before);if(!saved)db=before;return saved;},
- state(){return db;},run:withLiquidationTransferSaving,encode:encodeLiquidationTransferBody};`,context);
+ preparePages(){db.liquidationBatches=Array.from({length:25},(_,i)=>({id:'old-batch-'+i,createdAt:'2026-12-15T01:00:00Z',lines:[]}));},
+ page(){return liquidationBatchPage;},state(){return db;},run:withLiquidationTransferSaving,encode:encodeLiquidationTransferBody};`,context);
  return {api:context.api,requests};
 }
 test('liquidation transfer sends only affected records instead of 5000-item ledger and pricing history',async()=>{
@@ -55,4 +56,11 @@ test('slow transfer reports only anonymous stage timings after save, without del
  assert.equal(report.body.flow,'liquidation-transfer');assert.equal(report.body.outcome,'completed');
  assert.equal(report.body.requestMs,3000);assert.equal(report.body.totalMs,3000);
  assert.deepEqual(Object.keys(report.body).sort(),['flow','outcome','prepareMs','requestMs','renderMs','totalMs','requestBytes','compressed'].sort());
+});
+
+
+test('successful transfers open the page containing the saved batch',async()=>{
+ const {api}=await harness();api.preparePages();
+ assert.equal(await api.move(),true);
+ assert.equal(api.page(),3,'a saved batch outside the first ten stays visible after navigation');
 });
