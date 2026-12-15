@@ -3979,6 +3979,65 @@ async function toggleInventoryPoolHold(id) {
     render();
     toast(`${pool.id} is now ${pool.onHold ? 'ON HOLD' : 'AVAILABLE'}`);
 }
+let liquidationTransferSaving = false;
+function snapshotLiquidationTransfer(itemIds = [], poolIds = [], batchIds = []) {
+    const cloneSelected = (records, ids) => { const selected = new Set(ids); return (records || []).map(record => selected.has(record.id) ? JSON.parse(JSON.stringify(record)) : record); };
+    return { ...db, stock: cloneSelected(db.stock, itemIds), inventoryPools: cloneSelected(db.inventoryPools, poolIds), liquidationBatches: cloneSelected(db.liquidationBatches, batchIds) };
+}
+async function saveLiquidationTransfer(before) {
+    if (!(location.protocol === 'http:' || location.protocol === 'https:'))
+        return saveDB();
+    try {
+        const changes = { stock: [], inventoryPools: [], liquidationBatches: [] };
+        for (const key of Object.keys(changes)) {
+            const original = new Map((before[key] || []).map(record => [record.id, record]));
+            for (const record of db[key] || []) {
+                const previous = original.get(record.id);
+                if (previous !== record && (!previous || JSON.stringify(previous) !== JSON.stringify(record)))
+                    changes[key].push(record);
+                original.delete(record.id);
+            }
+            if (original.size)
+                throw new Error('A liquidation transfer cannot remove inventory or batches. Refresh and try again.');
+        }
+        const response = await fetch('/api/liquidation-transfer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: before._revision, changes }) });
+        if (response.status === 401) {
+            showLogin();
+            throw new Error('Sign in again before moving inventory.');
+        }
+        const result = await response.json().catch(() => null);
+        if (!response.ok)
+            throw new Error(result?.error || 'Could not confirm the transfer. Refresh before trying again.');
+        if (!Number.isInteger(result?.revision))
+            throw new Error('Could not confirm the transfer. Refresh before trying again.');
+        db._revision = Math.max(Number(db._revision || 0), result.revision);
+        return true;
+    }
+    catch (error) {
+        console.error('Liquidation transfer save failed', error);
+        toast(error.message || 'Could not save the transfer.');
+        return false;
+    }
+}
+async function withLiquidationTransferSaving(operation) {
+    if (liquidationTransferSaving)
+        return false;
+    liquidationTransferSaving = true;
+    const buttons = typeof document !== 'undefined' ? (document.querySelectorAll?.('#pool_liquidation_modal button,#inventory_move_confirmation button,#liquidation_batch_setup button,#open_liquidation_batch_modal button') || []) : [];
+    const states = Array.from(buttons, button => ({ button, disabled: button.disabled, text: button.textContent }));
+    states.forEach(({ button }) => {
+        button.disabled = true;
+        if (/confirmPoolLiquidation|confirmInventoryMoveToLiquidation|createLiquidationBatch|addItemsToOpenLiquidationBatch/.test(button.getAttribute?.('onclick') || ''))
+            button.textContent = 'Moving to liquidation…';
+    });
+    try {
+        return await operation();
+    }
+    finally {
+        liquidationTransferSaving = false;
+        states.forEach(({ button, disabled, text }) => { button.disabled = disabled; button.textContent = text; });
+    }
+}
 function closePoolLiquidationModal() { document.getElementById('pool_liquidation_modal')?.remove(); }
 function inventoryLiquidationFormSource(id, individual = false) {
     if (!individual)
@@ -4128,7 +4187,8 @@ function syncPoolsForLiquidationLines(lines, extraPoolId = '') {
         syncInventoryPool(pool); });
     return Array.from(ids);
 }
-async function confirmPoolLiquidation() {
+async function confirmPoolLiquidation() { return withLiquidationTransferSaving(() => confirmPoolLiquidationNow()); }
+async function confirmPoolLiquidationNow() {
     const pool = currentInventoryLiquidationFormSource();
     if (!pool)
         return;
@@ -4150,7 +4210,7 @@ async function confirmPoolLiquidation() {
             toast('Enter a batch name and assigned buyer');
             return;
         }
-        const beforeState = JSON.parse(JSON.stringify(db));
+        const beforeState = snapshotLiquidationTransfer(snapshot.items.map(item => item.id), pool.individualItemId ? [] : [pool.id], destination === 'new' ? [] : [destination]);
         const batch = destination === 'new' ? { id: nextSequenceId('LB', db.liquidationBatches), name, buyer, metal: pool.metal, lines: [], notes, createdAt: new Date().toISOString(), createdBy: currentUser?.displayName || '' } : db.liquidationBatches.find(record => record.id === destination);
         if (!batch) {
             toast('The selected liquidation batch is no longer available');
@@ -4163,7 +4223,7 @@ async function confirmPoolLiquidation() {
         }
         if (destination === 'new')
             db.liquidationBatches.push(batch);
-        if (!await saveDB()) {
+        if (!await saveLiquidationTransfer(beforeState)) {
             db = beforeState;
             render();
             toast('The item was not moved to Liquidation');
@@ -4181,7 +4241,7 @@ async function confirmPoolLiquidation() {
             toast('The selected liquidation batch is no longer available');
             return;
         }
-        const beforeState = JSON.parse(JSON.stringify(db)), move = preparePoolMove(pool, requested, costBasisOverride);
+        const beforeState = snapshotLiquidationTransfer(snapshot.items.map(item => item.id), [pool.id], [destination]), move = preparePoolMove(pool, requested, costBasisOverride);
         if (!move || !appendPoolMovesToLiquidationBatch(batch, [move])) {
             db = beforeState;
             toast('The pool could not be added to this liquidation batch');
@@ -4189,7 +4249,7 @@ async function confirmPoolLiquidation() {
         }
         delete batch.buyerOffer;
         refreshLiquidationBatchMetal(batch);
-        if (!await saveDB()) {
+        if (!await saveLiquidationTransfer(beforeState)) {
             db = beforeState;
             render();
             toast('The pool was not added to the liquidation batch');
@@ -4204,12 +4264,12 @@ async function confirmPoolLiquidation() {
         toast('Enter a batch name and assigned buyer');
         return;
     }
-    const beforeState = JSON.parse(JSON.stringify(db)), result = stagePoolLiquidationBatch(pool, prepared, { buyer, name, notes });
+    const beforeState = snapshotLiquidationTransfer(snapshot.items.map(item => item.id), [pool.id], []), result = stagePoolLiquidationBatch(pool, prepared, { buyer, name, notes });
     if (!result) {
         toast('The pool balance changed. Review it and try again.');
         return;
     }
-    if (!await saveDB()) {
+    if (!await saveLiquidationTransfer(beforeState)) {
         db = beforeState;
         render();
         toast('The pool was not moved to Liquidation');
@@ -4366,7 +4426,8 @@ function openInventoryMoveReview(selected, context) {
     updateInventoryMoveContinueState();
     modal.querySelector('.btn:last-child')?.focus();
 }
-async function confirmInventoryMoveToLiquidation() {
+async function confirmInventoryMoveToLiquidation() { return withLiquidationTransferSaving(() => confirmInventoryMoveToLiquidationNow()); }
+async function confirmInventoryMoveToLiquidationNow() {
     const pending = pendingInventoryMove;
     if (!pending) {
         closeInventoryMoveConfirmation();
@@ -4527,13 +4588,13 @@ async function addPendingInventoryMoveToExistingBatch(pending) {
         toast('The selected liquidation batch is no longer available');
         return false;
     }
-    const beforeState = JSON.parse(JSON.stringify(db));
+    const beforeState = snapshotLiquidationTransfer(pending.groups.flatMap(group => group.ids), pending.groups.flatMap(group => (group.poolMoves || []).map(move => move.poolId)), destination === 'new' ? [] : [destination]);
     if (pending.groups.length !== 1 || !appendInventoryMoveGroupToBatch(batch, pending.groups[0])) {
         db = beforeState;
         toast('The selected inventory could not be added to this batch');
         return false;
     }
-    if (!await saveDB()) {
+    if (!await saveLiquidationTransfer(beforeState)) {
         db = beforeState;
         render();
         toast('Inventory was not added to the liquidation batch');
@@ -4546,7 +4607,8 @@ async function addPendingInventoryMoveToExistingBatch(pending) {
     toast(`Inventory added to ${batch.id}`);
     return true;
 }
-async function createLiquidationBatch() {
+async function createLiquidationBatch() { return withLiquidationTransferSaving(() => createLiquidationBatchNow()); }
+async function createLiquidationBatchNow() {
     const pending = pendingLiquidationBatchSetup;
     if (!pending)
         return;
@@ -4562,7 +4624,7 @@ async function createLiquidationBatch() {
         toast('Enter a batch name and assigned buyer');
         return;
     }
-    const beforeState = JSON.parse(JSON.stringify(db));
+    const beforeState = snapshotLiquidationTransfer(pending.groups.flatMap(group => group.ids), pending.groups.flatMap(group => (group.poolMoves || []).map(move => move.poolId)), destination === 'new' ? [] : [destination]);
     let stagingFailed = false;
     prepared.forEach((group, index) => {
         const id = nextSequenceId('LB', db.liquidationBatches);
@@ -4580,7 +4642,7 @@ async function createLiquidationBatch() {
         toast('One or more inventory balances changed. Review the movement again.');
         return;
     }
-    const saved = await saveDB();
+    const saved = await saveLiquidationTransfer(beforeState);
     if (!saved) {
         db = beforeState;
         render();
@@ -5582,7 +5644,8 @@ function openLiquidationBatchEdit(id) {
         closeOpenLiquidationBatchModal(); });
     document.body.appendChild(modal);
 }
-async function addItemsToOpenLiquidationBatch() {
+async function addItemsToOpenLiquidationBatch() { return withLiquidationTransferSaving(() => addItemsToOpenLiquidationBatchNow()); }
+async function addItemsToOpenLiquidationBatchNow() {
     const batch = db.liquidationBatches.find(record => record.id === editingOpenLiquidationBatchId);
     if (!batch)
         return;
@@ -5602,7 +5665,7 @@ async function addItemsToOpenLiquidationBatch() {
         toast('One or more selected items or pools are no longer available');
         return;
     }
-    const beforeState = JSON.parse(JSON.stringify(db));
+    const beforeState = snapshotLiquidationTransfer([...items.map(item => item.id), ...poolMoves.flatMap(move => inventoryPoolItems(db.inventoryPools.find(pool => pool.id === move.poolId)).map(item => item.id))], chosenPoolIds, [batch.id]);
     Object.assign(batch, { name, buyer, notes: val('edit_open_batch_notes').trim() });
     delete batch.buyerOffer;
     const appendedItems = appendItemsToLiquidationBatch(batch, items);
@@ -5616,7 +5679,7 @@ async function addItemsToOpenLiquidationBatch() {
         toast('One or more selected pools changed. Review the batch again.');
         return;
     }
-    if (!await saveDB()) {
+    if (!await saveLiquidationTransfer(beforeState)) {
         db = beforeState;
         toast('Items were not added to the batch');
         return;

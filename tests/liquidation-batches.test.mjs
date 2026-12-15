@@ -378,14 +378,14 @@ async function loadInventoryApi() {
         pool_liquidation_notes: { value: '' }
       };
       const originalGet = document.getElementById, originalQuery = document.querySelector;
-      const originalSave = saveDB, originalRender = render, originalToast = toast, originalGoTab = goTab;
+      const originalSave = saveLiquidationTransfer, originalRender = render, originalToast = toast, originalGoTab = goTab;
       let saves = 0, message = '';
       document.getElementById = key => fields[key] || null;
       document.querySelector = () => ({ value: options.type || 'entire' });
-      saveDB = async () => { saves++; return options.save !== false; };
+      saveLiquidationTransfer = async () => { saves++; return options.save !== false; };
       render = () => ''; goTab = () => ''; toast = value => { message = value; };
       try { await confirmPoolLiquidation(); }
-      finally { document.getElementById = originalGet; document.querySelector = originalQuery; saveDB = originalSave; render = originalRender; goTab = originalGoTab; toast = originalToast; }
+      finally { document.getElementById = originalGet; document.querySelector = originalQuery; saveLiquidationTransfer = originalSave; render = originalRender; goTab = originalGoTab; toast = originalToast; }
       return JSON.parse(JSON.stringify({ stock: db.stock, pools: db.inventoryPools, batches: db.liquidationBatches, saves, message }));
     },
     preparePartialItem(id, weight, costBasis) {

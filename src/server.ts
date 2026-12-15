@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createClient, type Client, type InStatement } from '@libsql/client/web';
+import { isDeepStrictEqual } from 'node:util';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 const parentDirectory = path.resolve(currentDirectory, '..');
@@ -939,6 +940,120 @@ class PurchaseSaveError extends Error {
   constructor(message: string, status: number) { super(message); this.status = status; }
 }
 
+async function transferToLiquidation(body: Record<string, any>): Promise<{ok: boolean; revision: number}> {
+  const stores = ['stock','inventoryPools','liquidationBatches'] as const;
+  const changes = body.changes;
+  const invalid = (message: string): never => { throw new PurchaseSaveError(message, 400); };
+  if (!Number.isInteger(body.revision) || body.revision < 0 || !changes || typeof changes !== 'object' || Array.isArray(changes) ||
+      Object.keys(changes).some(key => !stores.includes(key as typeof stores[number])) ||
+      stores.some(key => !Array.isArray(changes[key])) || !changes.stock.length || !changes.liquidationBatches.length) invalid('Invalid liquidation transfer');
+  for (const key of stores) {
+    const ids = new Set<string>();
+    for (const record of changes[key]) {
+      if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.id !== 'string' || !record.id || ids.has(record.id)) invalid('Transfer records require unique IDs');
+      ids.add(record.id);
+    }
+  }
+  // A single statement captures all integrity dependencies and the revision
+  // consistently, without loading customers, pricing or pricing history.
+  const dependencies = ['stock','inventoryPools','liquidationBatches','liquidations','refiningBatches','retailSales'] as const;
+  const rows = await dbAll<LedgerStoredRow>([
+    ...dependencies.map(key => `SELECT '${key}' AS store,id,data FROM ${tableMap[key]}`),
+    "SELECT 'settings' AS store,key AS id,value AS data FROM settings WHERE key='ledger_revision'"
+  ].join(' UNION ALL '));
+  const current = ledgerStateFromRows(rows);
+  if (current._revision !== body.revision) throw new PurchaseSaveError('The ledger changed. Refresh before moving inventory again.', 409);
+  const next = structuredClone(current);
+  const originals = new Map(current.stock.map(item => [item.id,item]));
+  const patched = new Map<string, LedgerRecord>(changes.stock.map((item: LedgerRecord) => [item.id,item]));
+  const without = (record: LedgerRecord, fields: string[]) => Object.fromEntries(Object.entries(record).filter(([key]) => !fields.includes(key)));
+  const stockFields = ['status','currentWeight','cost','liquidationBatchId','inventoryWeightAdjustment'];
+  const poolFields = ['remainingWeight','remainingCost','status','updatedAt'];
+  for (const key of stores) {
+    const existing = new Map(current[key].map(record => [record.id,record]));
+    for (const record of changes[key] as LedgerRecord[]) {
+      const original = existing.get(record.id);
+      if (key !== 'liquidationBatches') {
+        if (!original || !isDeepStrictEqual(without(record,key === 'stock' ? stockFields : poolFields),without(original,key === 'stock' ? stockFields : poolFields))) invalid('Historical inventory and pool fields cannot be changed during transfer');
+        const numeric = key === 'stock' ? ['currentWeight','cost'] : ['remainingWeight','remainingCost'];
+        if (numeric.some(field => typeof record[field] !== 'number' || !Number.isFinite(record[field]) || Number(record[field]) < 0)) invalid('Invalid transfer balances');
+        if (key === 'stock') {
+          const adjustment = record.inventoryWeightAdjustment;
+          if (adjustment !== undefined && (typeof adjustment !== 'number' || !Number.isFinite(adjustment) || adjustment < 0)) invalid('Invalid inventory weight adjustment');
+          if (adjustment !== original!.inventoryWeightAdjustment) {
+            const expected = Math.max(Number(original!.inventoryWeightAdjustment || 0),Math.round((Number(original!.currentWeight)-Number(original!.netWeight))*100)/100);
+            if (adjustment !== expected) invalid('Inventory weight adjustment cannot be increased during transfer');
+          }
+        }
+      } else if (original) {
+        const oldLines = original.lines as unknown[];
+        if (!Array.isArray(oldLines) || !Array.isArray(record.lines) || record.lines.length < oldLines.length || !isDeepStrictEqual(record.lines.slice(0,oldLines.length),oldLines)) invalid('Existing liquidation allocations cannot be changed or removed');
+      }
+      const index = next[key].findIndex(item => item.id === record.id);
+      if (index < 0) next[key].push(record); else next[key][index] = record;
+    }
+  }
+  const pooled = new Map<string,{weight:number;cost:number;overridden:boolean;ids:Set<string>}>();
+  const pooledWeights = new Map<string,number>();
+  const fullIds = new Set<string>();
+  for (const batch of changes.liquidationBatches as LedgerRecord[]) {
+    const old = current.liquidationBatches.find(item => item.id === batch.id);
+    if (!Array.isArray(batch.lines)) invalid('Liquidation batch allocations are required');
+    const added = (batch.lines as LedgerRecord[]).slice(Array.isArray(old?.lines) ? old.lines.length : 0);
+    for (const line of added) {
+      const id = String(line.itemId ?? ''), original = originals.get(id), candidate = patched.get(id);
+      if (!original || !candidate || !['Available','For Refining','On Hold'].includes(String(original.status)) || original.liquidationBatchId ||
+          line.previousStatus !== original.status || ['weight','cost'].some(field => typeof line[field] !== 'number' || !Number.isFinite(line[field])) || Number(line.weight) <= 0 || Number(line.cost) < 0) invalid('Invalid source inventory allocation');
+      if (line.sourcePoolId && line.sourcePoolId !== original!.inventoryPoolId) invalid('Invalid source pool trace');
+      if (line.pooledAllocation === true) {
+        if (candidate!.status !== original!.status || candidate!.liquidationBatchId !== original!.liquidationBatchId) invalid('Partial allocations must preserve source inventory status');
+        const groupKey = original!.inventoryPoolId ? `pool:${original!.inventoryPoolId}` : `item:${id}`;
+        const group = pooled.get(groupKey) ?? {weight:0,cost:0,overridden:false,ids:new Set<string>()};
+        group.weight += Number(line.weight); group.cost += Number(line.cost); group.overridden ||= line.costBasisOverridden === true; group.ids.add(id);
+        pooledWeights.set(id,(pooledWeights.get(id) ?? 0)+Number(line.weight));
+        pooled.set(groupKey,group);
+      } else {
+        if (fullIds.has(id) || original!.inventoryPoolId || candidate!.status !== 'For Liquidation' || candidate!.liquidationBatchId !== batch.id ||
+            Math.abs(Number(candidate!.currentWeight)-Number(original!.currentWeight))>.005 || Math.abs(Number(line.weight)-Number(original!.currentWeight))>.005 ||
+            Math.abs(Number(candidate!.cost)-Number(line.cost))>.01 || (line.costBasisOverridden !== true && Math.abs(Number(line.cost)-Number(original!.cost))>.01)) invalid('Full allocation does not match source inventory');
+        fullIds.add(id);
+      }
+    }
+  }
+  const matched = new Set(fullIds);
+  for (const [key,group] of pooled) {
+    const source = current.stock.filter(item => key.startsWith('pool:') ? `pool:${item.inventoryPoolId}` === key : group.ids.has(item.id));
+    const candidates = source.map(item => patched.get(item.id) ?? item);
+    const total = (items: LedgerRecord[],field:string) => items.reduce((sum,item) => sum+Number(item[field]),0);
+    const oldWeight = total(source,'currentWeight'), newWeight = total(candidates,'currentWeight');
+    const oldCost = total(source,'cost'), newCost = total(candidates,'cost');
+    if (Math.abs(oldWeight-newWeight-group.weight)>.005 || newCost>oldCost+.01 ||
+        (!(newWeight<=.005 && group.overridden) && Math.abs(oldCost-newCost-group.cost)>.011) ||
+        (newWeight<=.005 && newCost>.01)) invalid('Pooled allocation does not match the removed weight or cost');
+    for (const item of source) {
+      const candidate = patched.get(item.id);
+      if (Math.abs(Number(item.currentWeight)-Number((candidate ?? item).currentWeight)-(pooledWeights.get(item.id) ?? 0))>.005) invalid('Allocation weight does not match its source inventory row');
+      if (candidate) {
+        if (candidate.status !== item.status || candidate.liquidationBatchId !== item.liquidationBatchId || Number(candidate.currentWeight)>Number(item.currentWeight)+.005 || fullIds.has(item.id)) invalid('Invalid pooled inventory change');
+        matched.add(item.id);
+      }
+    }
+  }
+  if (patched.size !== matched.size || !matched.size) invalid('Every changed inventory row must match a new liquidation allocation');
+  try { validateLedgerIntegrity(next); } catch (error) { invalid(error instanceof Error ? error.message : 'Invalid liquidation transfer'); }
+  try {
+    await dbBatch([
+      {sql:"INSERT INTO settings (key,value) SELECT 'liquidation_transfer_revision_guard',NULL WHERE CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER) != ?",args:[body.revision]},
+      ...stores.flatMap(key => (changes[key] as LedgerRecord[]).map(record => ({sql:`INSERT INTO ${tableMap[key]} (id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`,args:[record.id,JSON.stringify(record)]}))),
+      {sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(body.revision+1)]}
+    ]);
+  } catch (error) {
+    if (/constraint|liquidation_transfer_revision_guard/i.test(String(error))) throw new PurchaseSaveError('The ledger changed. Refresh before moving inventory again.',409);
+    throw error;
+  }
+  return {ok:true,revision:body.revision+1};
+}
+
 // Purchases are append-only. Read only their customer and small settings rows;
 // never upload, compare or rewrite the existing ledger to record a new receipt.
 async function createPurchase(body: Record<string, any>, user: AuthUser): Promise<Record<string, any>> {
@@ -1353,6 +1468,20 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
         timingSafeEqual(Buffer.from(suppliedHash, 'hex'), Buffer.from(row.password_hash, 'hex')));
       if (!valid || !row) return sendJson(response, 401, { error: 'Invalid administrator username or password' });
       return sendJson(response, 200, { verified: true, admin: { id: row.id, username: row.username, displayName: row.display_name } });
+    }
+    if (request.method === 'POST' && url.pathname === '/api/liquidation-transfer') {
+      if (user!.role !== 'admin') return sendJson(response,403,{error:'Administrator access required'});
+      const body = await readJsonBody(request);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response,400,{error:'Invalid liquidation transfer'});
+      const started=performance.now();let status=500;
+      const reply=(code:number,payload:unknown)=>{status=code;return sendJson(response,code,payload,{'Server-Timing':`transfer;dur=${(performance.now()-started).toFixed(1)}`});};
+      try { return reply(200,await transferToLiquidation(body as Record<string,any>)); }
+      catch (error) {
+        if (error instanceof PurchaseSaveError) return reply(error.status,{error:error.message});
+        throw error;
+      } finally {
+        console.info('liquidation_transfer_timing',JSON.stringify({status,setupMs:Math.round(started-requestStarted),transferMs:Math.round(performance.now()-started),totalMs:Math.round(performance.now()-requestStarted)}));
+      }
     }
     if (request.method === 'POST' && url.pathname === '/api/purchases') {
       const setupMs=performance.now()-requestStarted;
