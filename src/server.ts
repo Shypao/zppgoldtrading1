@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createClient, type Client, type InStatement } from '@libsql/client/web';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -915,6 +915,95 @@ export function validateLedgerIntegrity(state: LedgerState): void {
   }
 }
 
+class PurchaseSaveError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
+}
+
+// Purchases are append-only. Read only their customer and small settings rows;
+// never upload, compare or rewrite the existing ledger to record a new receipt.
+async function createPurchase(body: Record<string, any>, user: AuthUser): Promise<Record<string, any>> {
+  if (user.role !== 'admin' && !user.permissions.includes('gold.buy')) throw new PurchaseSaveError('Buying access required', 403);
+  const batchId = body.batchId;
+  if (typeof batchId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(batchId) ||
+      !Number.isInteger(body.revision) || body.revision < 0 || !Array.isArray(body.items) || !body.items.length || body.items.length > 500) {
+    throw new PurchaseSaveError('Invalid purchase request', 400);
+  }
+  const customer = body.customer == null ? null : {
+    id: body.customer.id, name: String(body.customer.name ?? '').trim(),
+    contact: String(body.customer.contact ?? ''), notes: String(body.customer.notes ?? '')
+  };
+  if (customer && (typeof customer.id !== 'string' || !customer.id || !customer.name)) throw new PurchaseSaveError('Invalid seller', 400);
+  const fields = ['id','batchId','date','recordedAt','customerId','customerName','paymentMethod','metal','karat','itemType','status',
+    'grossWeight','deductions','netWeight','currentWeight','rate','systemRate','rateOverridden','payoutOverridden','suggestedAmount','payout','cost','remarks','overrideReason'];
+  const ids = new Set<string>();
+  const items: LedgerRecord[] = body.items.map((raw: Record<string, any>) => {
+    if (!raw || typeof raw !== 'object') throw new PurchaseSaveError('Invalid purchase item', 400);
+    const item = Object.fromEntries(fields.filter(key => Object.hasOwn(raw, key)).map(key => [key, raw[key]])) as LedgerRecord;
+    const numeric = ['netWeight','currentWeight','rate','systemRate','payout','cost'];
+    if (typeof item.id !== 'string' || !item.id || ids.has(item.id) || item.batchId !== batchId ||
+        !validDateKey(String(item.date ?? '')) || !Number.isFinite(Date.parse(String(item.recordedAt ?? ''))) ||
+        !['Gold','Silver','Platinum'].includes(String(item.metal)) || !String(item.karat ?? '').trim() ||
+        !['Jewelry','Scrap'].includes(String(item.itemType)) || !['Available','For Refining','On Hold'].includes(String(item.status)) ||
+        !['Cash','Bank transfer','GCash'].includes(String(item.paymentMethod)) ||
+        numeric.some(key => typeof item[key] !== 'number' || !Number.isFinite(item[key])) ||
+        Number(item.netWeight) <= 0 || item.currentWeight !== item.netWeight || Number(item.rate) <= 0 ||
+        Number(item.systemRate) < 0 || Number(item.payout) < 0 || item.cost !== item.payout ||
+        typeof item.customerId !== 'string' || typeof item.customerName !== 'string') {
+      throw new PurchaseSaveError('Invalid purchase item', 400);
+    }
+    ids.add(item.id); item.staff = user.displayName;
+    return item;
+  });
+  const first = items[0];
+  if (items.some(item => ['date','recordedAt','customerId','customerName','paymentMethod'].some(key => item[key] !== first[key])) ||
+      (customer && customer.id !== first.customerId) || (!first.customerId && (customer || first.customerName))) {
+    throw new PurchaseSaveError('Purchase items must belong to one seller and receipt', 400);
+  }
+  const markerKey = `purchase_receipt:${batchId}`;
+  const fingerprint = createHash('sha256').update(JSON.stringify({userId:user.id,customer,items})).digest('hex');
+  const rows = await dbAll<{key:string;value:string}>("SELECT key,value FROM settings WHERE key IN ('pricing','ledger_revision',?)", [markerKey]);
+  const readReplay = (value: string) => {
+    const stored = JSON.parse(value);
+    if (stored.fingerprint !== fingerprint) throw new PurchaseSaveError('This purchase has already been recorded. Check transaction history before trying again.', 409);
+    return stored.result;
+  };
+  const replay = rows.find(row => row.key === markerKey);
+  if (replay) return readReplay(replay.value);
+  const revision = Number(rows.find(row => row.key === 'ledger_revision')?.value ?? 0);
+  if (revision !== body.revision) throw new PurchaseSaveError('The ledger changed in another session. Refresh and try again. Your payout draft is retained.', 409);
+  const pricing = JSON.parse(rows.find(row => row.key === 'pricing')?.value ?? '{}');
+  if (user.role !== 'admin' && pricing.staffRateEditingUnlocked !== true &&
+      items.some(item => item.rate !== item.systemRate || item.rateOverridden === true)) {
+    throw new PurchaseSaveError('Buying-rate overrides are locked by an administrator', 403);
+  }
+  if (first.customerId && !customer) {
+    const existing = await dbGet<{data:string}>('SELECT data FROM customers WHERE id = ?', [String(first.customerId)]);
+    if (!existing) throw new PurchaseSaveError('Seller no longer exists. Choose a seller and try again.', 400);
+    const savedCustomer = JSON.parse(existing.data);
+    items.forEach(item => { item.customerName = savedCustomer.name; });
+  }
+  const result = {ok:true,batchId,revision:revision+1,items,customer};
+  try {
+    await dbBatch([
+      // A failed revision check aborts the entire SQL transaction before any
+      // customer/item can be inserted. Concurrent ledger saves cannot erase it.
+      {sql:"INSERT INTO settings (key,value) SELECT 'purchase_revision_guard',NULL WHERE CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER) != ?",args:[revision]},
+      ...(customer ? [{sql:'INSERT INTO customers (id,data) VALUES (?,?)',args:[customer.id,JSON.stringify(customer)]}] : []),
+      ...items.map(item => ({sql:'INSERT INTO inventory (id,data) VALUES (?,?)',args:[item.id,JSON.stringify(item)]})),
+      {sql:'INSERT INTO settings (key,value) VALUES (?,?)',args:[markerKey,JSON.stringify({fingerprint,result})]},
+      {sql:"UPDATE settings SET value = ? WHERE key='ledger_revision'",args:[String(revision+1)]}
+    ]);
+  } catch (error) {
+    // Also recover when the database committed but its acknowledgement was lost.
+    const stored = await dbGet<{value:string}>('SELECT value FROM settings WHERE key = ?', [markerKey]);
+    if (stored) return readReplay(stored.value);
+    if (/constraint|purchase_revision_guard/i.test(String(error))) throw new PurchaseSaveError('The ledger changed or this purchase already exists. Refresh and check transaction history before retrying.', 409);
+    throw error;
+  }
+  return result;
+}
+
 async function saveState(state: LedgerState): Promise<void> {
   removeInventoryLocationFields(state.stock);
   validateLedgerIntegrity(state);
@@ -1235,6 +1324,15 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
         timingSafeEqual(Buffer.from(suppliedHash, 'hex'), Buffer.from(row.password_hash, 'hex')));
       if (!valid || !row) return sendJson(response, 401, { error: 'Invalid administrator username or password' });
       return sendJson(response, 200, { verified: true, admin: { id: row.id, username: row.username, displayName: row.display_name } });
+    }
+    if (request.method === 'POST' && url.pathname === '/api/purchases') {
+      const body = await readJsonBody(request);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response,400,{error:'Invalid purchase request'});
+      try { return sendJson(response,200,await createPurchase(body as Record<string,any>,user!)); }
+      catch (error) {
+        if (error instanceof PurchaseSaveError) return sendJson(response,error.status,{error:error.message});
+        throw error;
+      }
     }
     if (request.method === 'PUT' && url.pathname === '/api/state') {
       const body = await readJsonBody(request);

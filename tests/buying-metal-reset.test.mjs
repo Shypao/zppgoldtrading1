@@ -39,7 +39,7 @@ for (const metal of ['Silver', 'Platinum']) {
     vm.runInContext(`${source}\nseedEmptyLedger(); ensureShape(); currentUser={role:'admin',displayName:'Admin'};
       buyingDraftForm={b_metal:'${metal}',b_karat:'999',b_rate:'100',b_date:todayStr(),b_pay:'Cash',b_status:'Available'};
       purchaseBatch=[{id:'line-1',metal:'${metal}',karat:'999',itemType:'Scrap',netWeight:1,currentWeight:1,rate:100,payout:100}];
-      render=()=>mount(renderBuying()); saveDB=async()=>true; syncCashflow=async()=>{}; toast=()=>{};
+      render=()=>mount(renderBuying()); savePurchase=async()=>true; syncCashflow=async()=>{}; toast=()=>{};
       render(); globalThis.commit=commitPurchaseBatch; globalThis.today=todayStr;`, context);
     assert.equal(elements.get('b_metal').value, metal);
     let completed = false;

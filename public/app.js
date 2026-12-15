@@ -1827,6 +1827,7 @@ async function deleteCustomerRecord() {
 /* ============================= BUYING ============================= */
 let purchaseBatch = [];
 let purchaseCommitBusy = false;
+let pendingPurchaseCommit = null;
 let buyingDraftForm = {};
 let buyingDraftSaveTimer = null;
 let buyingDraftSavedDate = '';
@@ -2306,6 +2307,8 @@ async function loadBuyingDraft() {
         const draft = await response.json();
         purchaseBatch = Array.isArray(draft.items) ? draft.items : [];
         buyingDraftForm = draft.form && typeof draft.form === 'object' ? draft.form : {};
+        if (purchaseBatch.length && !buyingDraftForm.purchaseReceiptId)
+            buyingDraftForm.purchaseReceiptId = 'buy_' + purchaseBatch[0].id;
         buyingDraftSavedDate = String(draft.savedDate || buyingDraftForm.b_date || '');
         rollDefaultBuyingDraftDateForward();
         buyingDraftLoaded = true;
@@ -2329,6 +2332,8 @@ function rollDefaultBuyingDraftDateForward() {
 }
 async function saveBuyingDraft() {
     captureBuyingDraftForm();
+    if (purchaseBatch.length && !buyingDraftForm.purchaseReceiptId)
+        buyingDraftForm.purchaseReceiptId = 'buy_' + purchaseBatch[0].id;
     try {
         const response = await fetch('/api/buying-draft', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: purchaseBatch, form: buyingDraftForm }) });
         if (!response.ok)
@@ -2599,6 +2604,8 @@ async function addPurchaseItem() {
     if (!item)
         return;
     captureBuyingDraftForm();
+    if (!buyingDraftForm.purchaseReceiptId)
+        buyingDraftForm.purchaseReceiptId = uid('buy');
     purchaseBatch.push(item);
     ['b_gross', 'b_ded', 'b_payout', 'b_remarks'].forEach(id => { const e = document.getElementById(id); if (e)
         e.value = ''; });
@@ -2686,39 +2693,81 @@ function openPurchaseSummary() {
     document.body.appendChild(modal);
 }
 function closePurchaseSummary() { document.getElementById('purchase_summary_modal')?.remove(); }
+async function savePurchase(purchase) {
+    if (!(location.protocol === 'http:' || location.protocol === 'https:')) {
+        const stockCount = db.stock.length, customerCount = db.customers.length;
+        if (purchase.customer)
+            db.customers.push(purchase.customer);
+        db.stock.push(...purchase.items);
+        if (await saveDB())
+            return true;
+        db.stock.splice(stockCount);
+        db.customers.splice(customerCount);
+        return false;
+    }
+    try {
+        const response = await fetch('/api/purchases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(purchase) });
+        if (response.status === 401) {
+            showLogin();
+            throw new Error('Sign in again. Your payout draft is retained.');
+        }
+        const result = await response.json().catch(() => null);
+        if (!response.ok)
+            throw new Error(result?.error || 'Purchase save failed. Check transaction history before retrying.');
+        if (!Number.isInteger(result?.revision) || !Array.isArray(result.items) || result.batchId !== purchase.batchId)
+            throw new Error('Could not confirm the save. Check transaction history before retrying.');
+        const knownIds = new Set(db.stock.map(item => item.id));
+        for (const item of result.items)
+            if (!knownIds.has(item.id)) {
+                db.stock.push(item);
+                knownIds.add(item.id);
+            }
+        if (result.customer && !db.customers.some(customer => customer.id === result.customer.id))
+            db.customers.push(result.customer);
+        db._revision = Math.max(Number(db._revision || 0), result.revision);
+        return true;
+    }
+    catch (error) {
+        console.error('Purchase save failed', error);
+        toast(error.message || 'Could not save the purchase. Your payout draft is retained.');
+        return false;
+    }
+}
 async function commitPurchaseBatch(printAfter = false) {
     if (!purchaseBatch.length || purchaseCommitBusy)
         return;
     purchaseCommitBusy = true;
+    const buttons = document.getElementById('purchase_summary_modal')?.querySelectorAll?.('button') || [];
+    buttons.forEach(button => { button.disabled = true; });
     try {
         captureBuyingDraftForm();
         const customer = purchaseCustomer();
-        const previousCustomerCount = db.customers.length, previousStockCount = db.stock.length;
-        let customerId = customer.id;
-        if (customer.isNew) {
-            customerId = uid('cust');
-            db.customers.push({ id: customerId, name: customer.name, contact: '', notes: '' });
+        const form = { date: val('b_date') || todayStr(), customerId: customer.id, customerName: customer.name, paymentMethod: val('b_pay'),
+            staff: currentUser?.displayName || 'Signed-in staff', status: val('b_status'), remarks: val('b_remarks') };
+        const signature = JSON.stringify({ user: currentUser?.id, customer, form, items: purchaseBatch });
+        if (!pendingPurchaseCommit || pendingPurchaseCommit.signature !== signature) {
+            const customerId = customer.isNew ? uid('cust') : customer.id;
+            // Persist receipt identity with the draft, independent of line edits.
+            // Stable line IDs also prevent recovered drafts from duplicating stock.
+            const batchId = buyingDraftForm.purchaseReceiptId || ('buy_' + (purchaseBatch[0].id || uid('line')));
+            buyingDraftForm.purchaseReceiptId = batchId;
+            const shared = { ...form, recordedAt: new Date().toISOString(), customerId, batchId };
+            delete shared.remarks;
+            const items = purchaseBatch.map((item, index) => ({ ...item, ...shared, id: 'stk_' + (item.id || batchId + '_' + index), cost: item.payout, remarks: String(item.remarks ?? form.remarks).trim() }));
+            pendingPurchaseCommit = { signature, payload: { revision: Number(db._revision || 0), batchId,
+                    customer: customer.isNew ? { id: customerId, name: customer.name, contact: '', notes: '' } : null, items } };
         }
-        const batchId = uid('buy');
-        const shared = { date: val('b_date') || todayStr(), recordedAt: new Date().toISOString(), customerId, customerName: customer.name, paymentMethod: val('b_pay'), staff: currentUser?.displayName || 'Signed-in staff',
-            status: val('b_status'), batchId };
-        purchaseBatch.forEach(item => db.stock.push({ ...item, ...shared, id: uid('stk'), cost: item.payout, remarks: String(item.remarks ?? val('b_remarks')).trim() }));
-        const count = purchaseBatch.length, total = roundMoney(purchaseBatch.reduce((sum, item) => sum + Number(item.payout), 0));
-        const saved = await saveDB();
-        if (!saved) {
-            db.customers.splice(previousCustomerCount);
-            db.stock.splice(previousStockCount);
-            toast('The purchase was not recorded. Your payout draft is still saved.');
+        const purchase = pendingPurchaseCommit.payload;
+        const count = purchase.items.length, total = roundMoney(purchase.items.reduce((sum, item) => sum + Number(item.payout), 0));
+        if (!await savePurchase(purchase))
             return;
-        }
+        pendingPurchaseCommit = null;
         purchaseBatch = [];
         closePurchaseSummary();
-        // Reset the form synchronously before rebuilding metal/grade controls.
-        // The draft DELETE continues in the background without delaying the UI.
         void clearBuyingDraft();
         const refreshBuying = () => { render(); void syncCashflow(); };
         if (printAfter) {
-            openPurchaseReceipt(batchId);
+            openPurchaseReceipt(purchase.batchId);
             // Paint the confirmed receipt before rebuilding the buying form.
             if (typeof requestAnimationFrame === 'function')
                 requestAnimationFrame(() => setTimeout(refreshBuying, 0));
@@ -2731,6 +2780,7 @@ async function commitPurchaseBatch(printAfter = false) {
     }
     finally {
         purchaseCommitBusy = false;
+        buttons.forEach(button => { button.disabled = false; });
     }
 }
 function receiptWeightNumber(value) { return Number(value || 0).toLocaleString('en-PH', { minimumFractionDigits: 0, maximumFractionDigits: 2 }); }
