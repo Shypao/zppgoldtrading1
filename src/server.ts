@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createClient, type Client, type InStatement } from '@libsql/client/web';
 import { isDeepStrictEqual } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
 const parentDirectory = path.resolve(currentDirectory, '..');
@@ -1469,9 +1470,39 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       if (!valid || !row) return sendJson(response, 401, { error: 'Invalid administrator username or password' });
       return sendJson(response, 200, { verified: true, admin: { id: row.id, username: row.username, displayName: row.display_name } });
     }
+    if (request.method === 'POST' && url.pathname === '/api/client-timing') {
+      if (user!.role !== 'admin') return sendJson(response,403,{error:'Administrator access required'});
+      let body: unknown;
+      try { body = await readJsonBody(request); }
+      catch { return sendJson(response,400,{error:'Invalid client timing'}); }
+      const fields = ['flow','outcome','prepareMs','requestMs','renderMs','totalMs','requestBytes','compressed'];
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response,400,{error:'Invalid client timing'});
+      const timing = body as Record<string,unknown>;
+      if (Object.keys(timing).length !== fields.length || Object.keys(timing).some(key => !fields.includes(key)) ||
+          timing.flow !== 'liquidation-transfer' || (timing.outcome !== 'completed' && timing.outcome !== 'failed') || typeof timing.compressed !== 'boolean' ||
+          ['prepareMs','requestMs','renderMs','totalMs','requestBytes'].some(key => typeof timing[key] !== 'number' || !Number.isFinite(timing[key]) || Number(timing[key]) < 0 || Number(timing[key]) > (key === 'requestBytes' ? 10_000_000 : 3_600_000))) {
+        return sendJson(response,400,{error:'Invalid client timing'});
+      }
+      console.info('client_timing',JSON.stringify(Object.fromEntries(fields.map(key => [key,timing[key]]))));
+      return sendJson(response,202,{ok:true});
+    }
     if (request.method === 'POST' && url.pathname === '/api/liquidation-transfer') {
       if (user!.role !== 'admin') return sendJson(response,403,{error:'Administrator access required'});
-      const body = await readJsonBody(request);
+      let body: unknown;
+      try {
+        body = await readJsonBody(request);
+        if (body && typeof body === 'object' && !Array.isArray(body) && ('compression' in body || 'data' in body)) {
+          const envelope = body as Record<string,unknown>;
+          if (Object.keys(envelope).length !== 2 || envelope.compression !== 'gzip-base64' || typeof envelope.data !== 'string' || !envelope.data.length || envelope.data.length > 10_000_000 ||
+              envelope.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(envelope.data)) throw new Error('Invalid envelope');
+          const compressed = Buffer.from(envelope.data,'base64');
+          if (compressed.toString('base64') !== envelope.data) throw new Error('Invalid envelope');
+          body = JSON.parse(gunzipSync(compressed,{maxOutputLength:10_000_000}).toString('utf8'));
+        }
+      } catch {
+        // Decode failures can contain input fragments; never log their errors.
+        return sendJson(response,400,{error:'Invalid liquidation transfer'});
+      }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response,400,{error:'Invalid liquidation transfer'});
       const started=performance.now();let status=500;
       const reply=(code:number,payload:unknown)=>{status=code;return sendJson(response,code,payload,{'Server-Timing':`transfer;dur=${(performance.now()-started).toFixed(1)}`});};

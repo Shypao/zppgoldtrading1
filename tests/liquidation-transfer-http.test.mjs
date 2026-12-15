@@ -6,6 +6,7 @@ import path from 'node:path';
 import net from 'node:net';
 import test from 'node:test';
 import vm from 'node:vm';
+import {gzipSync} from 'node:zlib';
 
 test('compact liquidation transfers validate allocations and preserve unrelated financial records atomically',async()=>{
   const dir=await realpath(await mkdtemp(path.join(tmpdir(),'zpp-transfer-')));
@@ -38,6 +39,7 @@ test('compact liquidation transfers validate allocations and preserve unrelated 
     assert.equal((await request('/api/state','PUT',seed,admin.cookie)).status,200);
     const state=async()=>(await request('/api/state','GET',undefined,admin.cookie)).json;
     const post=(body,cookie=admin.cookie)=>request('/api/liquidation-transfer','POST',body,cookie);
+    const compressed=body=>({compression:'gzip-base64',data:gzipSync(JSON.stringify(body)).toString('base64')});
     const batch=(id,lines)=>({id,name:'Batch '+id,buyer:'Assigned buyer',metal:'Gold',lines,createdAt:'2026-12-15T01:00:00.000Z',createdBy:'Administrator'});
     const line=(id,weight=2,cost=100)=>({itemId:id,previousStatus:'Available',weight,cost});
     const full=(snapshot,id,batchId)=>({revision:snapshot._revision,changes:{stock:[{...snapshot.stock.find(x=>x.id===id),status:'For Liquidation',liquidationBatchId:batchId}],inventoryPools:[],liquidationBatches:[batch(batchId,[line(id)])]}});
@@ -48,14 +50,14 @@ test('compact liquidation transfers validate allocations and preserve unrelated 
     const override=full(current,'a','first');
     override.changes.stock[0].cost=130;
     override.changes.liquidationBatches[0].lines[0]={...line('a',2,130),costBasisOverridden:true};
-    const first=await post(override);
+    const first=await post(compressed(override));
     assert.equal(first.status,200,JSON.stringify(first.json));
     assert.equal(first.json.revision,current._revision+1);
     const stale=current;
     current=await state();
     const pool=current.inventoryPools[0];
     const partial={revision:current._revision,changes:{stock:current.stock.filter(x=>['p1','p2'].includes(x.id)).map(x=>({...x,currentWeight:x.id==='p1'?1:x.currentWeight,cost:x.id==='p1'?45:135})),inventoryPools:[{...pool,remainingWeight:4,remainingCost:180,status:'PARTIALLY LIQUIDATED',updatedAt:'2026-12-15T02:00:00.000Z'}],liquidationBatches:[batch('pooled',[{...line('p1',1,20),pooledAllocation:true,costBasisOverridden:true,sourcePoolId:'pool'}])]}};
-    assert.equal((await post(partial)).status,200);
+    assert.equal((await post(compressed(partial))).status,200);
     current=await state();
     assert.equal(current.stock.find(x=>x.id==='p1').cost,45);
     assert.equal(current.stock.find(x=>x.id==='p2').cost,135,'unchanged-weight pool member receives its share of remaining cost');
@@ -67,6 +69,19 @@ test('compact liquidation transfers validate allocations and preserve unrelated 
     assert.equal((await post(append)).status,200);
     current=await state();
     const beforeInvalid=JSON.stringify(current);
+    for(const envelope of [
+      {compression:'gzip-base64',data:'not base64'},
+      {compression:'gzip-base64',data:'ZE=='},
+      {compression:'gzip-base64',data:Buffer.from('not gzip').toString('base64')},
+      {compression:'gzip-base64',data:gzipSync('not json: PRIVATE_RECORD_SENTINEL').toString('base64')},
+      {...compressed(full(current,'c','bad-envelope')),private:'PRIVATE_RECORD_SENTINEL'},
+      {compression:'gzip-base64',data:gzipSync(Buffer.alloc(10_000_001,32)).toString('base64')}
+    ]) {
+      const rejected=await post(envelope);
+      assert.equal(rejected.status,400);
+      assert.deepEqual(rejected.json,{error:'Invalid liquidation transfer'});
+    }
+    assert.equal(log.includes('PRIVATE_RECORD_SENTINEL'),false,'decode errors never log request content');
     const invalid=full(current,'c','bad');
     invalid.changes.stock[0].payout=999;
     assert.equal((await post(invalid)).status,400,'purchase history is immutable');
@@ -140,6 +155,24 @@ test('compact liquidation transfers validate allocations and preserve unrelated 
     assert.equal(individual.sent.changes.stock[0].currentWeight,1);
     assert.equal(individual.sent.changes.stock[0].cost,80);
     assert.equal(individual.after.liquidationBatches.find(x=>x.id==='partial-individual').lines[0].cost,20);
+
+    const beforeTelemetry=JSON.stringify(await state());
+    const timing={flow:'liquidation-transfer',outcome:'completed',prepareMs:12,requestMs:2300,renderMs:20,totalMs:2332,requestBytes:6414,compressed:true};
+    const report=(value,cookie=admin.cookie)=>request('/api/client-timing','POST',value,cookie);
+    assert.equal((await report(timing,'')).status,401);
+    assert.equal((await report(timing,staff.cookie)).status,403);
+    for(const value of [
+      {...timing,seller:'PRIVATE_TELEMETRY_SENTINEL'}, {...timing,requestMs:-1}, {...timing,totalMs:3_600_001},
+      {...timing,prepareMs:'12'}, {...timing,requestBytes:10_000_001}, {...timing,compressed:'true'},
+      {...timing,flow:'purchase'}, {...timing,outcome:'unknown'}, {...timing,outcome:['completed']}, {...timing,requestMs:null}, []
+    ]) assert.equal((await report(value)).status,400);
+    assert.equal((await report(timing)).status,202);
+    assert.equal((await report({...timing,outcome:'failed',compressed:false})).status,202);
+    assert.equal(JSON.stringify(await state()),beforeTelemetry,'telemetry does not modify any ledger state or revision');
+    await new Promise(resolve=>setTimeout(resolve,20));
+    const timingLogs=log.split('\n').filter(line=>line.startsWith('client_timing ')).map(line=>JSON.parse(line.slice('client_timing '.length)));
+    assert.deepEqual(timingLogs,[timing,{...timing,outcome:'failed',compressed:false}]);
+    assert.equal(log.includes('PRIVATE_TELEMETRY_SENTINEL'),false);
   } finally {
     if(child){child.kill('SIGTERM');await new Promise(resolve=>{if(child.exitCode!==null||child.signalCode!==null)resolve();else child.once('exit',resolve);});}
     await rm(dir,{recursive:true,force:true});
