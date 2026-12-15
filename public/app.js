@@ -468,7 +468,9 @@ function calculatedRateFromBase(metal, key, base) {
         return 0;
     let rate = 0;
     if (customPurity !== null) {
-        rate = base * (customPurity / 100);
+        rate = metal === 'Silver'
+            ? configuredSilver925Rate(base) * (customPurity / 92.5)
+            : base * (customPurity / 100);
     }
     else if (metal === 'Gold') {
         rate = base * configuredGradeMultiplier(metal, key);
@@ -2559,7 +2561,7 @@ function recalcBuying() {
     if (netEl)
         netEl.textContent = fmtWeight(net);
     if (rateLabel)
-        rateLabel.textContent = rateOverridden ? 'Buying rate override (this item only)' : !rateOverrideAllowed ? 'Buying rate (Daily Rate Setup · locked)' : karat && customPurityFromKey(karat) !== null ? `Buying rate (${gradeLabel(metal, karat)} × ${metal} base)` : 'Buying rate (uses Daily Rate Setup)';
+        rateLabel.textContent = rateOverridden ? 'Buying rate override (this item only)' : !rateOverrideAllowed ? 'Buying rate (Daily Rate Setup · locked)' : karat && customPurityFromKey(karat) !== null ? (metal === 'Silver' ? 'Buying rate (Silver 925 basis × purity ÷ 92.5%)' : `Buying rate (${gradeLabel(metal, karat)} × ${metal} base)`) : 'Buying rate (uses Daily Rate Setup)';
     ratePanel?.classList.toggle('is-overridden', rateOverridden);
     if (dailyRateReference)
         dailyRateReference.textContent = `Daily rate: ${fmtMoney(systemRate)}/g`;

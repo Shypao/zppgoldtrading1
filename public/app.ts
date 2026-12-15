@@ -358,7 +358,9 @@ function calculatedRateFromBase(metal,key,base){
   if(!Number.isFinite(base)||base<=0||(!gradeMeta(metal,key)&&customPurity===null)) return 0;
   let rate=0;
   if(customPurity!==null){
-    rate=base*(customPurity/100);
+    rate=metal==='Silver'
+      ?configuredSilver925Rate(base)*(customPurity/92.5)
+      :base*(customPurity/100);
   }
   else if(metal==='Gold'){
     rate=base*configuredGradeMultiplier(metal,key);
@@ -1976,7 +1978,7 @@ function recalcBuying(){
   buyingDraftForm.b_rate_overridden=rateOverridden?'true':'false';
   const netEl=document.getElementById('b_net_display'),rateLabel=document.getElementById('b_rate_label'),ratePanel=document.getElementById('b_rate_panel'),dailyRateReference=document.getElementById('b_daily_rate_reference'),rateReset=document.getElementById('b_rate_reset'),suggestedEl=document.getElementById('b_suggested_display'),payoutEl=document.getElementById('b_payout');
   if(netEl) netEl.textContent=fmtWeight(net);
-  if(rateLabel) rateLabel.textContent=rateOverridden?'Buying rate override (this item only)':!rateOverrideAllowed?'Buying rate (Daily Rate Setup · locked)':karat&&customPurityFromKey(karat)!==null?`Buying rate (${gradeLabel(metal,karat)} × ${metal} base)`:'Buying rate (uses Daily Rate Setup)';
+  if(rateLabel) rateLabel.textContent=rateOverridden?'Buying rate override (this item only)':!rateOverrideAllowed?'Buying rate (Daily Rate Setup · locked)':karat&&customPurityFromKey(karat)!==null?(metal==='Silver'?'Buying rate (Silver 925 basis × purity ÷ 92.5%)':`Buying rate (${gradeLabel(metal,karat)} × ${metal} base)`):'Buying rate (uses Daily Rate Setup)';
   ratePanel?.classList.toggle('is-overridden',rateOverridden);
   if(dailyRateReference) dailyRateReference.textContent=`Daily rate: ${fmtMoney(systemRate)}/g`;
   dailyRateReference?.classList.toggle('is-hidden',!rateOverridden);
