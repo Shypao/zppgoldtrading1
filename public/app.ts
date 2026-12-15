@@ -38,8 +38,10 @@ function cashflowDateStr(value=new Date()){
   return `${date.year}-${date.month}-${date.day}`;
 }
 function monthStr(){ return todayStr().slice(0,7); }
-function fmtMoney(n){ n=Number(n)||0; return 'PHP ' + Math.round(n).toLocaleString('en-PH',{maximumFractionDigits:0}); }
-function fmtMoneyExact(n){ n=Number(n)||0; return 'PHP ' + n.toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+const moneyNumberFormat=new Intl.NumberFormat('en-PH',{maximumFractionDigits:0});
+const exactMoneyNumberFormat=new Intl.NumberFormat('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2});
+function fmtMoney(n){ n=Number(n)||0; return 'PHP ' + moneyNumberFormat.format(Math.round(n)); }
+function fmtMoneyExact(n){ n=Number(n)||0; return 'PHP ' + exactMoneyNumberFormat.format(n); }
 function fmtWeight(n){ return (Number(n)||0).toFixed(2) + ' g'; }
 function roundMoney(n){ return Math.round((Number(n)+Number.EPSILON)*100)/100; }
 function roundPeso(n){ return Math.round(Number(n)||0); }
@@ -231,6 +233,7 @@ function canEditDailyRates(){ return isAdmin()||staffRateEditingUnlocked(); }
 function canOverrideBuyingRate(){ return isAdmin()||staffRateEditingUnlocked(); }
 function allowedTabs(){ return TABS.filter(tab=>isAdmin()||(!tab.permission&&tab.staff)||currentUser?.permissions?.includes(tab.permission)); }
 function showLogin(){
+  invalidateBuyingDraftRequests();
   currentUser=null;
   document.getElementById('appShell')?.classList.add('is-hidden');
   document.getElementById('loginScreen')?.classList.remove('is-hidden');
@@ -269,6 +272,7 @@ async function signIn(event){
   }catch(error){ errorEl.textContent=error.message||'Sign-in failed'; }
 }
 async function signOut(){
+  invalidateBuyingDraftRequests();
   try{ await fetch('/api/logout',{method:'POST'}); }catch(ignore){}
   db={rates:[],customers:[],stock:[],inventoryPools:[],liquidationBatches:[],liquidations:[],refiningBatches:[],retailSales:[]};
   userAccounts=[]; currentCashflow=null;buyingDraftLoaded=false;buyingDraftLoading=false; showLogin();
@@ -1455,6 +1459,10 @@ let purchaseCommitBusy=false;
 let pendingPurchaseCommit=null;
 let buyingDraftForm={};
 let buyingDraftSaveTimer=null;
+let buyingDraftMutationQueue=Promise.resolve();
+let buyingDraftGeneration=0;
+let buyingDraftSessionGeneration=0;
+let buyingDraftSaveVersion=0;
 let buyingDraftSavedDate='';
 let buyingDraftLoaded=false;
 let buyingDraftLoading=false;
@@ -1763,10 +1771,14 @@ function captureBuyingDraftForm(){
 async function loadBuyingDraft(){
   if(buyingDraftLoaded||buyingDraftLoading)return;
   buyingDraftLoading=true;
+  const generation=buyingDraftGeneration,version=buyingDraftSaveVersion;
+  const accountId=currentUser?.id,session=buyingDraftSessionGeneration;
   try{
     const response=await fetch('/api/buying-draft',{cache:'no-store'});
     if(!response.ok) return;
     const draft=await response.json();
+    if(accountId!==currentUser?.id||session!==buyingDraftSessionGeneration)return;
+    if(generation!==buyingDraftGeneration||version!==buyingDraftSaveVersion||purchaseCommitBusy){buyingDraftLoaded=true;return;}
     purchaseBatch=Array.isArray(draft.items)?draft.items:[];
     buyingDraftForm=draft.form&&typeof draft.form==='object'?draft.form:{};
     if(purchaseBatch.length&&!buyingDraftForm.purchaseReceiptId)buyingDraftForm.purchaseReceiptId='buy_'+purchaseBatch[0].id;
@@ -1774,8 +1786,8 @@ async function loadBuyingDraft(){
     rollDefaultBuyingDraftDateForward();
     buyingDraftLoaded=true;
   }catch(error){ console.error('Buying draft load failed',error); }
-  finally{buyingDraftLoading=false;}
-  if(currentTab==='buying') render();
+  finally{if(accountId===currentUser?.id&&session===buyingDraftSessionGeneration)buyingDraftLoading=false;}
+  if(accountId===currentUser?.id&&session===buyingDraftSessionGeneration&&currentTab==='buying')render();
 }
 function rollDefaultBuyingDraftDateForward(){
   const today=todayStr(),draftDate=String(buyingDraftForm.b_date||'');
@@ -1784,25 +1796,53 @@ function rollDefaultBuyingDraftDateForward(){
   buyingDraftSavedDate=today;
   return true;
 }
+function invalidateBuyingDraftRequests(){
+  buyingDraftSessionGeneration++;buyingDraftGeneration++;buyingDraftSaveVersion++;
+  clearTimeout(buyingDraftSaveTimer);buyingDraftMutationQueue=Promise.resolve();
+  buyingDraftLoaded=false;buyingDraftLoading=false;
+}
+function enqueueBuyingDraftMutation(operation){
+  const pending=buyingDraftMutationQueue.then(operation,operation);
+  buyingDraftMutationQueue=pending.catch(()=>{});
+  return pending;
+}
 async function saveBuyingDraft(){
+  if(purchaseCommitBusy)return;
   captureBuyingDraftForm();
   if(purchaseBatch.length&&!buyingDraftForm.purchaseReceiptId)buyingDraftForm.purchaseReceiptId='buy_'+purchaseBatch[0].id;
-  try{
-    const response=await fetch('/api/buying-draft',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:purchaseBatch,form:buyingDraftForm})});
-    if(!response.ok) throw new Error('Draft save failed');
-    const result=await response.json().catch(()=>null);
-    buyingDraftSavedDate=String(result?.savedDate||todayStr());
-  }catch(error){ console.error('Buying draft save failed',error); toast('Could not save the current payout draft'); }
+  const generation=buyingDraftGeneration,version=++buyingDraftSaveVersion;
+  const accountId=currentUser?.id,session=buyingDraftSessionGeneration;
+  const body=JSON.stringify({items:purchaseBatch,form:buyingDraftForm});
+  return enqueueBuyingDraftMutation(async()=>{
+    if(accountId!==currentUser?.id||session!==buyingDraftSessionGeneration||generation!==buyingDraftGeneration||version!==buyingDraftSaveVersion||purchaseCommitBusy)return;
+    try{
+      const response=await fetch('/api/buying-draft',{method:'PUT',headers:{'Content-Type':'application/json'},body});
+      if(!response.ok)throw new Error('Draft save failed');
+      const result=await response.json().catch(()=>null);
+      if(generation===buyingDraftGeneration&&version===buyingDraftSaveVersion)buyingDraftSavedDate=String(result?.savedDate||todayStr());
+    }catch(error){
+      console.error('Buying draft save failed',error);
+      if(generation===buyingDraftGeneration)toast('Could not save the current payout draft');
+    }
+  });
 }
 function scheduleBuyingDraftSave(){
-  captureBuyingDraftForm(); clearTimeout(buyingDraftSaveTimer);
-  buyingDraftSaveTimer=setTimeout(()=>saveBuyingDraft(),450);
+  captureBuyingDraftForm();clearTimeout(buyingDraftSaveTimer);
+  if(!purchaseCommitBusy)buyingDraftSaveTimer=setTimeout(()=>saveBuyingDraft(),450);
 }
-async function clearBuyingDraft(){
-  clearTimeout(buyingDraftSaveTimer); buyingDraftForm={}; buyingDraftSavedDate='';buyingDraftLoaded=true;
+async function clearBuyingDraft(receiptTiming=null){
+  clearTimeout(buyingDraftSaveTimer);buyingDraftGeneration++;buyingDraftSaveVersion++;
+  const accountId=currentUser?.id,session=buyingDraftSessionGeneration;
+  buyingDraftForm={};buyingDraftSavedDate='';buyingDraftLoaded=true;
   const defaults={b_seller_name:'',b_date:'',b_pay:'Cash',b_metal:'Gold',b_itemtype:'Scrap',b_karat:'',b_custom_purity:'',b_gross:'',b_ded:'',b_rate:'',b_payout:'',b_staff:'',b_status:'Available',b_remarks:''};
   Object.entries(defaults).forEach(([id,value])=>{const input=document.getElementById(id);if(!input)return;if(input.type==='checkbox')input.checked=value==='true';else input.value=value;});
-  try{ await fetch('/api/buying-draft',{method:'DELETE'}); }catch(error){ console.error('Buying draft clear failed',error); }
+  return enqueueBuyingDraftMutation(async()=>{
+    if(accountId!==currentUser?.id||session!==buyingDraftSessionGeneration)return;
+    try{
+      const headers=receiptTiming?{'X-Receipt-Client-Timing':JSON.stringify(receiptTiming)}:{};
+      await fetch('/api/buying-draft',{method:'DELETE',headers});
+    }catch(error){console.error('Buying draft clear failed',error);}
+  });
 }
 function renderBuying(){
   rollDefaultBuyingDraftDateForward();
@@ -2076,7 +2116,7 @@ function openPurchaseSummary(){
     <div class="summary-lines">${purchaseBatch.map((item,index)=>`<div class="summary-line"><div><strong>${index+1}. ${esc(item.metal)} ${esc(gradeLabel(item.metal,item.karat))}</strong><span>${esc(item.itemType)} · ${fmtWeight(item.netWeight)} × ${fmtMoney(item.rate)}/g</span></div><strong>${fmtMoney(item.payout)}</strong></div>`).join('')}</div>
     <div class="summary-grand"><div><span>${purchaseBatch.length} item${purchaseBatch.length===1?'':'s'} · ${fmtWeight(totalWeight)}</span><strong>Grand total</strong></div><div>${fmtMoney(total)}</div></div>
     <div class="summary-meta">Seller: ${customer.name?esc(customer.name):'<strong>Not provided</strong>'} · ${fmtDate(val('b_date')||todayStr())} · ${esc(val('b_pay'))} · Staff: ${esc(currentUser?.displayName||'Signed-in staff')}</div>
-    <div class="form-actions"><button class="btn secondary" onclick="closePurchaseSummary()">Back to items</button><button class="btn secondary" onclick="commitPurchaseBatch(false)">Record only</button><button class="btn" onclick="commitPurchaseBatch(true)">Confirm &amp; view receipt</button></div>
+    <div class="form-actions"><button class="btn secondary" onclick="closePurchaseSummary()">Back to items</button><button class="btn secondary" onclick="commitPurchaseBatch(false,this)">Record only</button><button class="btn" onclick="commitPurchaseBatch(true,this)">Confirm &amp; view receipt</button></div>
   </div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closePurchaseSummary();});
   document.body.appendChild(modal);
@@ -2103,9 +2143,13 @@ async function savePurchase(purchase){
     return true;
   }catch(error){console.error('Purchase save failed',error);toast(error.message||'Could not save the purchase. Your payout draft is retained.');return false;}
 }
-async function commitPurchaseBatch(printAfter=false){
+async function commitPurchaseBatch(printAfter=false,trigger=null){
   if(!purchaseBatch.length||purchaseCommitBusy)return;
   purchaseCommitBusy=true;
+  const startedAt=Date.now(),originalLabel=trigger?.textContent;
+  let purchaseSaved=false;
+  clearTimeout(buyingDraftSaveTimer);buyingDraftSaveVersion++;
+  if(trigger)trigger.textContent='Saving purchase…';
   const buttons=document.getElementById('purchase_summary_modal')?.querySelectorAll?.('button')||[];
   buttons.forEach(button=>{button.disabled=true;});
   try{
@@ -2128,22 +2172,34 @@ async function commitPurchaseBatch(printAfter=false){
     }
     const purchase=pendingPurchaseCommit.payload;
     const count=purchase.items.length,total=roundMoney(purchase.items.reduce((sum,item)=>sum+Number(item.payout),0));
+    const saveStartedAt=Date.now();
     if(!await savePurchase(purchase))return;
+    purchaseSaved=true;
+    const receiptTiming={saveMs:Date.now()-saveStartedAt,receiptInsertMs:0,totalMs:0};
     pendingPurchaseCommit=null;purchaseBatch=[];closePurchaseSummary();
-    void clearBuyingDraft();
+    void clearBuyingDraft(receiptTiming);
     const refreshBuying=()=>{render();void syncCashflow();};
     if(printAfter){
+      const receiptStartedAt=Date.now();
       openPurchaseReceipt(purchase.batchId);
+      receiptTiming.receiptInsertMs=Date.now()-receiptStartedAt;
       // Paint the confirmed receipt before rebuilding the buying form.
       if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>setTimeout(refreshBuying,0));
       else refreshBuying();
     }else refreshBuying();
+    receiptTiming.totalMs=Date.now()-startedAt;
     toast(`${count} items recorded · ${fmtMoney(total)}`);
-  }finally{purchaseCommitBusy=false;buttons.forEach(button=>{button.disabled=false;});}
+  }finally{
+    purchaseCommitBusy=false;buttons.forEach(button=>{button.disabled=false;});
+    if(trigger)trigger.textContent=originalLabel;
+    if(!purchaseSaved)void saveBuyingDraft();
+  }
 }
 
-function receiptWeightNumber(value){ return Number(value||0).toLocaleString('en-PH',{minimumFractionDigits:0,maximumFractionDigits:2}); }
-function receiptMoneyNumber(value){ return Math.round(Number(value)||0).toLocaleString('en-PH',{maximumFractionDigits:0}); }
+function receiptWeightNumber(value){ return receiptWeightNumberFormat.format(Number(value||0)); }
+const receiptWeightNumberFormat=new Intl.NumberFormat('en-PH',{minimumFractionDigits:0,maximumFractionDigits:2});
+const receiptMoneyNumberFormat=new Intl.NumberFormat('en-PH',{maximumFractionDigits:0});
+function receiptMoneyNumber(value){ return receiptMoneyNumberFormat.format(Math.round(Number(value)||0)); }
 function receiptStaffName(first){
   const signedIn=typeof currentUser!=='undefined'?(currentUser?.displayName||currentUser?.username||''):'';
   return signedIn||first?.staff||'Not recorded';

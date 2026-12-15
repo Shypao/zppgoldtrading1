@@ -247,6 +247,9 @@ function defaultPricingSettings(): PricingSettings {
   } as PricingSettings;
 }
 
+// Bump this key when adding startup migrations so existing databases run them once.
+const databaseInitializationKey = 'database_initialized_v1';
+
 async function initializeDatabase(): Promise<void> {
   if (usesUpstream) return;
   if (tursoDatabaseUrl && !tursoAuthToken) throw new Error('TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL is configured');
@@ -254,12 +257,27 @@ async function initializeDatabase(): Promise<void> {
     localDatabase.exec('PRAGMA journal_mode=WAL');
     localDatabase.exec('PRAGMA foreign_keys=ON');
   }
+  try {
+    const initialized = await dbGet<{ value: string; hasUsers: number }>(
+      'SELECT value, EXISTS(SELECT 1 FROM users) AS hasUsers FROM settings WHERE key = ?', [databaseInitializationKey]);
+    if (initialized?.value === '1') {
+      if (!Number(initialized.hasUsers)) await ensureDefaultUsers();
+      return;
+    }
+  } catch (error) {
+    // Fresh and older databases can be missing either table. Other failures
+    // must surface rather than accidentally starting initialization writes.
+    if (!/no such table:\s*(?:settings|users)\b/i.test(String(error))) throw error;
+  }
   await dbBatch([
     ...schemaStatements.map(sql=>({sql})),
     {sql:"INSERT INTO settings (key, value) VALUES ('ledger_revision', '0') ON CONFLICT(key) DO NOTHING"},
     {sql:"INSERT INTO settings (key, value) VALUES ('pricing', ?) ON CONFLICT(key) DO NOTHING",args:[JSON.stringify(defaultPricingSettings())]}
   ]);
-  try { await dbRun("ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'"); } catch (error) { if (!String(error).includes('duplicate column')) throw error; }
+  const userColumns = await dbAll<{ name: string }>('PRAGMA table_info(users)');
+  if (!userColumns.some(column => column.name === 'permissions')) {
+    try { await dbRun("ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '[]'"); } catch (error) { if (!String(error).includes('duplicate column')) throw error; }
+  }
   const permissionMigration = await dbGet<{ value: string }>("SELECT value FROM settings WHERE key = 'staff_permissions_migrated_v1'");
   if (!permissionMigration) {
     await dbRun("UPDATE users SET permissions = ? WHERE role = 'staff' AND (permissions IS NULL OR permissions = '[]')", [JSON.stringify(DEFAULT_STAFF_PERMISSIONS)]);
@@ -267,6 +285,7 @@ async function initializeDatabase(): Promise<void> {
   }
   await migrateForSellingInventory();
   await ensureDefaultUsers();
+  await dbRun('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [databaseInitializationKey, '1']);
 }
 
 const databaseReady = initializeDatabase();
@@ -1308,6 +1327,15 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       return sendJson(response, 200, { ok: true, savedDate });
     }
     if (request.method === 'DELETE' && url.pathname === '/api/buying-draft') {
+      const rawTiming=request.headers['x-receipt-client-timing'];
+      if(typeof rawTiming==='string'&&rawTiming.length<500){
+        try{
+          const timing=JSON.parse(rawTiming),fields=['saveMs','receiptInsertMs','totalMs'];
+          if(fields.every(key=>typeof timing[key]==='number'&&Number.isFinite(timing[key])&&timing[key]>=0&&timing[key]<=3_600_000)){
+            console.info('receipt_client_timing',JSON.stringify(Object.fromEntries(fields.map(key=>[key,Math.round(timing[key])]))));
+          }
+        }catch{/* Diagnostics must never affect draft cleanup. */}
+      }
       await dbRun('DELETE FROM settings WHERE key = ?', [buyingDraftKey(user!)]);
       return sendJson(response, 200, { ok: true });
     }
