@@ -22,7 +22,7 @@ test('new purchase API writes only purchase records with atomic revision and ret
   assert.ok(ready,'isolated test server starts: '+serverLog);
   const request=async(route,{method='GET',cookie='',body}={})=>{
    const response=await fetch(base+route,{method,headers:{'Content-Type':'application/json',Cookie:cookie},...(body?{body:JSON.stringify(body)}:{})});
-   return {status:response.status,json:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]};
+   return {status:response.status,json:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0],timing:response.headers.get('server-timing')};
   };
   const admin=await request('/api/login?includeState=1',{method:'POST',body:{username:'admin',password:'Testing-cancel-admin'}});
   const staff=await request('/api/login',{method:'POST',body:{username:'staff',password:'Testing-cancel-staff'}});
@@ -33,6 +33,7 @@ test('new purchase API writes only purchase records with atomic revision and ret
   assert.equal((await post(makePurchase('anonymous'),'')).status,401);
   const first=makePurchase('first');
   const saved=await post(first);assert.equal(saved.status,200,JSON.stringify(saved.json));
+  assert.match(saved.timing,/setup;dur=[0-9.]+,body;dur=[0-9.]+,save;dur=[0-9.]+/);
   assert.equal(saved.json.revision,initial._revision+1);assert.equal(saved.json.items.length,1);
   assert.equal(saved.json.items[0].staff,'Administrator');
   assert.equal((await request('/api/state',{method:'PUT',cookie:admin.cookie,body:initial})).status,409,'stale full-ledger save cannot erase compact purchases');

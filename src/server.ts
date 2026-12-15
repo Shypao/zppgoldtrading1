@@ -1137,6 +1137,7 @@ async function proxyApiRequest(request: IncomingMessage,response: ServerResponse
 }
 
 export async function requestHandler(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const requestStarted=performance.now();
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? `${host}:${port}`}`);
   try {
     if (url.pathname === '/api/market') return sendJson(response, 410, { error: 'Internet pricing is disabled. Enter buying rates manually in Daily Rate Setup.' });
@@ -1326,12 +1327,26 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       return sendJson(response, 200, { verified: true, admin: { id: row.id, username: row.username, displayName: row.display_name } });
     }
     if (request.method === 'POST' && url.pathname === '/api/purchases') {
-      const body = await readJsonBody(request);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response,400,{error:'Invalid purchase request'});
-      try { return sendJson(response,200,await createPurchase(body as Record<string,any>,user!)); }
-      catch (error) {
-        if (error instanceof PurchaseSaveError) return sendJson(response,error.status,{error:error.message});
-        throw error;
+      const setupMs=performance.now()-requestStarted;
+      let bodyMs=0,saveStarted=performance.now(),status=500,itemCount=0;
+      const reply=(code:number,payload:unknown)=>{
+        status=code;
+        const saveMs=performance.now()-saveStarted;
+        return sendJson(response,code,payload,{'Server-Timing':`setup;dur=${setupMs.toFixed(1)},body;dur=${bodyMs.toFixed(1)},save;dur=${saveMs.toFixed(1)}`});
+      };
+      try {
+        const bodyStarted=performance.now(),body=await readJsonBody(request);
+        bodyMs=performance.now()-bodyStarted;saveStarted=performance.now();
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400,{error:'Invalid purchase request'});
+        itemCount=Array.isArray((body as Record<string,any>).items)?(body as Record<string,any>).items.length:0;
+        try { return reply(200,await createPurchase(body as Record<string,any>,user!)); }
+        catch (error) {
+          if (error instanceof PurchaseSaveError) return reply(error.status,{error:error.message});
+          throw error;
+        }
+      } finally {
+        // Timings only: never log seller names, receipt IDs, rates or amounts.
+        console.info('purchase_save_timing',JSON.stringify({status,itemCount,setupMs:Math.round(setupMs),bodyMs:Math.round(bodyMs),saveMs:Math.round(performance.now()-saveStarted),totalMs:Math.round(performance.now()-requestStarted)}));
       }
     }
     if (request.method === 'PUT' && url.pathname === '/api/state') {
