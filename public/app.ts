@@ -651,8 +651,14 @@ function dashboardSearchValue(...values){ return esc(values.filter(value=>value!
 function purchaseHistoryDateMatch(item){
   return (!purchaseHistoryFrom||item.date>=purchaseHistoryFrom)&&(!purchaseHistoryTo||item.date<=purchaseHistoryTo);
 }
+function purchaseNewestFirst(a,b){
+  const dateOrder=String(b.date||'').localeCompare(String(a.date||''));
+  if(dateOrder)return dateOrder;
+  const first=Date.parse(String(a.recordedAt||'')),second=Date.parse(String(b.recordedAt||''));
+  return (Number.isFinite(second)?second:0)-(Number.isFinite(first)?first:0);
+}
 function purchaseHistoryRecords(){
-  return db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)).slice().sort((a,b)=>b.date.localeCompare(a.date));
+  return db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)).slice().sort(purchaseNewestFirst);
 }
 function applyPurchaseHistoryDates(){
   const from=val('purchase_history_from'),to=val('purchase_history_to');
@@ -4957,7 +4963,7 @@ function purchaseSellerKey(item){
 }
 function purchaseSellerGroups(purchases){
   const groups=new Map();
-  purchases.forEach(item=>{
+  purchases.slice().sort(purchaseNewestFirst).forEach(item=>{
     const key=purchaseSellerKey(item);
     if(!groups.has(key))groups.set(key,{key,date:item.date,seller:String(item.customerName||'').trim()||'Walk-in',items:[],weight:0,payout:0});
     const group=groups.get(key);group.items.push(item);group.weight+=Number(item.netWeight||0);group.payout+=Number(item.payout||0);
@@ -5012,7 +5018,7 @@ function renderReports(){
   const allReadyStock=db.stock.filter(s=>!s.inventoryPoolId&&!s.refiningBatchId&&(s.status==='Available'||s.status==='For Refining')&&s.currentWeight>0);
   const readyStock=allReadyStock.filter(readinessDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
   const renderPurchaseReport=()=>{
-    const purchases=allPurchases.filter(purchaseHistoryDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
+    const purchases=allPurchases.filter(purchaseHistoryDateMatch).slice().sort(purchaseNewestFirst);
     const sellerGroups=purchaseSellerGroups(purchases);
     const purchaseWeight=purchases.reduce((sum,item)=>sum+Number(item.netWeight||0),0);
     const purchasePayout=purchases.reduce((sum,item)=>sum+Number(item.payout||0),0);
