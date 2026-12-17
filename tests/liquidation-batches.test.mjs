@@ -37,7 +37,7 @@ async function loadInventoryApi() {
     applyInventorySelection(actions, filter = {}) {
       const originalRender = render, originalQuery = document.querySelectorAll, originalGet = document.getElementById;
       let renders = 0;
-      const controls = Object.fromEntries(['inventory_apply_category','inventory_move_selected','inventory_pool_selected','inventory_merge_pools','inventory_clear_selected','inventory_selected_pool_count','inventory_liq_count'].map(id => [id, { disabled: false, textContent: '' }]));
+      const controls = Object.fromEntries(['inventory_apply_category','inventory_move_selected','inventory_pool_selected','inventory_split_pool','inventory_clear_selected','inventory_selected_pool_count','inventory_liq_count'].map(id => [id, { disabled: false, textContent: '' }]));
       const inputs = db.stock.filter(item => !item.inventoryPoolId).map(item => ({ dataset: { inventoryMoveId: item.id }, checked: false }));
       const pools = db.inventoryPools.map(pool => ({ dataset: { inventoryPoolId: pool.id }, checked: false }));
       document.querySelectorAll = selector => selector === '[data-inventory-move-id]' ? inputs : selector === '[data-inventory-pool-id]' ? pools : [];
@@ -240,6 +240,33 @@ async function loadInventoryApi() {
       } finally {
         document.getElementById = originalGet; saveDB = originalSave; render = originalRender; toast = originalToast;
       }
+    },
+    async submitPoolSplit(id,quantity,unit='g',succeeds=true) {
+      const oldGet=document.getElementById,oldSave=saveDB,oldRender=render,oldToast=toast;
+      const controls={inventory_pool_split_modal:{dataset:{poolId:id},remove(){}},inventory_pool_split_weight:{value:String(quantity),dataset:{unit}},inventory_pool_split_unit:{value:unit},inventory_pool_split_cost:{value:''},inventory_pool_split_remaining_cost:{value:''}};
+      let saves=0;
+      document.getElementById=key=>controls[key]||null;saveDB=async()=>{saves++;return succeeds;};render=()=>'';toast=()=>{};
+      inventorySplitCostOverridden=false;
+      try{
+        updateInventoryPoolSplitCostPreview();
+        const preview={split:controls.inventory_pool_split_cost.value,remaining:controls.inventory_pool_split_remaining_cost.value};
+        await confirmInventoryPoolSplit();
+        return JSON.parse(JSON.stringify({preview,saves,stock:db.stock,pools:db.inventoryPools}));
+      }finally{document.getElementById=oldGet;saveDB=oldSave;render=oldRender;toast=oldToast;}
+    },
+    changeSplitUnit(id,quantity,from,to){
+      const oldGet=document.getElementById;
+      const input={value:String(quantity),dataset:{unit:from}};
+      const controls={inventory_pool_split_modal:{dataset:{poolId:id}},inventory_pool_split_weight:input,inventory_pool_split_unit:{value:to},inventory_pool_split_cost:{},inventory_pool_split_remaining_cost:{}};
+      document.getElementById=key=>controls[key]||null;inventorySplitCostOverridden=false;
+      try{changeInventoryPoolSplitUnit();return JSON.parse(JSON.stringify({input,grams:inventoryPoolSplitWeight(),cost:controls.inventory_pool_split_cost.value}));}
+      finally{document.getElementById=oldGet;}
+    },
+    async returnWholeLiquidationBatch(id){
+      const oldSave=saveDB,oldRender=render,oldToast=toast,oldConfirm=globalThis.confirm;
+      saveDB=async()=>true;render=()=>'';toast=()=>{};globalThis.confirm=()=>true;
+      try{await returnLiquidationBatch(id);return JSON.parse(JSON.stringify({stock:db.stock,pools:db.inventoryPools,batches:db.liquidationBatches}));}
+      finally{saveDB=oldSave;render=oldRender;toast=oldToast;globalThis.confirm=oldConfirm;}
     },
     openPoolSplit(id) {
       appended.length = 0;
@@ -1235,7 +1262,7 @@ test('inventory offers manual Pool selected and the Combine dates liquidation ac
   const api = await loadInventoryApi();
   api.setState(stateFixture());
   const html = api.renderInventory();
-  assert.match(html, /Pool selected/);
+  assert.match(html, /id="inventory_pool_selected"[^>]*>Pool<\/button>/);
   assert.doesNotMatch(html, /Pool Gold \/ Silver/);
   assert.match(html, /openCombineLiquidationDateSelection\(\)[^>]*>Combine dates</);
 
@@ -1281,9 +1308,8 @@ test('inventory displays a pool as one available row with combined weight and co
   assert.match(editModal, /id="edit_pool_cost"/);
   assert.match(editModal, /id="edit_pool_remarks"/);
   assert.match(editModal, /Pool items/);
-  assert.match(editModal, /data-pool-return-item-id="pool-a"/);
-  assert.match(editModal, /data-pool-return-item-id="pool-b"/);
-  assert.match(editModal, /Return selected to Inventory/);
+  assert.match(editModal, /Original records · 2/);
+  assert.doesNotMatch(editModal, /data-pool-return-item-id|Return selected to Inventory/);
   assert.match(editModal, /returnSelectedPoolItemsToInventory\(true\)[^>]*>Return entire pool to Inventory/);
 
   const liquidationModal = api.openPoolLiquidation('POOL-0003');
@@ -1502,7 +1528,7 @@ test('Select all and checkbox changes keep multiple visible pools and individual
   assert.deepEqual(Array.from(all.items), ['single']);
   assert.deepEqual(Array.from(all.pools), ['POOL-A', 'POOL-B']);
   assert.ok(all.poolInputs.every(input => input.checked));
-  assert.equal(all.controls.inventory_merge_pools.disabled, false);
+  assert.equal(all.controls.inventory_split_pool.disabled, true);
   const toggled = api.applyInventorySelection([{ kind: 'pool', id: 'POOL-A', checked: false }, { kind: 'pool', id: 'POOL-A', checked: true }]);
   assert.equal(toggled.renders, 0);
   assert.deepEqual(Array.from(toggled.pools), ['POOL-B', 'POOL-A']);
@@ -1513,7 +1539,7 @@ test('Select all and checkbox changes keep multiple visible pools and individual
   assert.deepEqual(Array.from(filtered.pools), ['POOL-A']);
   assert.deepEqual(Array.from(filtered.items), ['single']);
   const unchecked = api.applyInventorySelection([{ kind: 'pool', id: 'POOL-A', checked: false }]);
-  assert.equal(unchecked.controls.inventory_merge_pools.disabled, true);
+  assert.equal(unchecked.controls.inventory_split_pool.disabled, true);
   assert.deepEqual(Array.from(unchecked.items), ['single']);
 });
 
@@ -1531,7 +1557,8 @@ test('checked inventory pools can be reviewed and merged into one available pool
   api.setState(state);
 
   const inventoryHtml = api.renderInventory();
-  assert.match(inventoryHtml, /id="inventory_merge_pools"[^>]*disabled[^>]*>Merge selected pools</);
+  assert.doesNotMatch(inventoryHtml, /inventory_merge_pools|Merge selected pools/);
+  assert.match(inventoryHtml, /id="inventory_split_pool"[^>]*disabled[^>]*>Split Pool</);
 
   const modalHtml = api.openPoolMerge(['POOL-0001', 'POOL-0002']);
   assert.match(modalHtml, /Merge 2 selected pools/);
@@ -1806,7 +1833,7 @@ test('same-purity pool counts as one liquidation item and preserves source alloc
   assert.match(breakdown, /8\.00 g/);
   const html = api.openPoolEdit('POOL-CUSTOM');
   assert.match(html, /<h3>Pool item<\/h3>/);
-  assert.match(html, /<details><summary>Choose items to return · Original records/);
+  assert.match(html, /<details><summary>Original records/);
 });
 
 test('weight dropdown separates karats and quantity breakdown filters to the selected karat', async () => {
@@ -2279,7 +2306,9 @@ test('visible return-entire-pool action preserves weights and costs and rolls ba
   let result=await api.returnEntirePool('POOL-A',false);
   assert.equal(result.pools.length,1);assert.equal(result.stock[0].inventoryPoolId,'POOL-A');
   result=await api.returnEntirePool('POOL-A');
-  assert.equal(result.pools.length,0);assert.equal(result.stock[0].inventoryPoolId,undefined);
+  assert.equal(result.pools.length,1);assert.equal(result.stock[0].inventoryPoolId,'POOL-A');
+  assert.equal(result.pools[0].id,'POOL-A');assert.equal(result.pools[0].onHold,false);
+  assert.equal(result.pools[0].remainingWeight,16);assert.equal(result.pools[0].remainingCost,1318.56);
   assert.equal(result.stock[0].status,'Available');assert.equal(result.stock[0].currentWeight,16);
   assert.equal(result.stock[0].cost,1318.56);assert.equal(result.stock[0].netWeight,20);assert.equal(result.stock[0].payout,1500);
 });
@@ -2344,4 +2373,67 @@ test('cashflow offers admin cancellation and keeps reverted transactions as non-
   assert.match(api.cashflowDetailRows(),/Reverted · cancellation recorded/);
   assert.match(api.cashflowAdjustmentRows(),/Purchase reverted/);
   assert.match(api.cashflowAdjustmentRows(),/\+PHP 500/);
+});
+
+
+function splitUnitPoolFixture(){
+  const state=stateFixture();
+  state.stock=[{id:'unit-a',date:'2026-12-17',metal:'Silver',karat:'925',itemType:'Scrap',status:'Available',inventoryPoolId:'POOL-UNIT',netWeight:1000,currentWeight:1000,cost:10000,payout:10000},{id:'unit-b',date:'2026-12-17',metal:'Silver',karat:'925',itemType:'Scrap',status:'Available',inventoryPoolId:'POOL-UNIT',netWeight:3000,currentWeight:3000,cost:30000,payout:30000}];
+  state.inventoryPools=[{id:'POOL-UNIT',metal:'Silver',karat:'925',itemIds:['unit-a','unit-b'],originalWeight:4000,originalCost:40000,onHold:false}];
+  state.liquidationBatches=[];state.liquidations=[];state.refiningBatches=[];state.retailSales=[];
+  return state;
+}
+test('split pool units preserve the entered quantity, cost preview and gram precision',async()=>{
+  const api=await loadInventoryApi();api.setState(splitUnitPoolFixture());
+  const modal=api.openPoolSplit('POOL-UNIT');
+  assert.match(modal,/id="inventory_pool_split_unit"/);
+  assert.match(modal,/<option value="kg">kg<\/option>/);
+  let converted=api.changeSplitUnit('POOL-UNIT',250.01,'g','kg');
+  assert.equal(converted.input.value,'0.25001');assert.equal(converted.input.step,'0.00001');
+  assert.equal(converted.grams,250.01);assert.equal(converted.cost,'2,500.1');
+  converted=api.changeSplitUnit('POOL-UNIT',0.25001,'kg','g');
+  assert.equal(converted.input.value,'250.01');assert.equal(converted.grams,250.01);
+});
+test('kg and g split submissions create two pooled rows with matching weights and costs',async()=>{
+  for(const [quantity,unit] of [[0.25,'kg'],[250,'g']]){
+    const api=await loadInventoryApi();api.setState(splitUnitPoolFixture());
+    const result=await api.submitPoolSplit('POOL-UNIT',quantity,unit);
+    assert.equal(result.saves,1);assert.equal(result.preview.split,'2,500');
+    assert.equal(result.pools.length,2);assert.equal(result.pools[0].remainingWeight,3750);
+    assert.equal(result.pools[1].remainingWeight,250);assert.equal(result.pools[1].remainingCost,2500);
+    assert.equal(result.stock.reduce((sum,item)=>sum+item.currentWeight,0),4000);
+    assert.equal(result.stock.reduce((sum,item)=>sum+item.cost,0),40000);
+    assert.deepEqual(Array.from(result.stock.filter(item=>!item.inventorySplitFromId),item=>item.netWeight),[1000,3000]);
+    const html=api.renderInventory();
+    assert.equal((html.match(/data-inventory-pool-id=/g)||[]).length,2);
+    assert.doesNotMatch(html,/data-inventory-move-id=/);
+    assert.doesNotMatch(html,/inventory_merge_pools/);
+  }
+});
+test('invalid kg split and failed persistence preserve the original pooled inventory',async()=>{
+  for(const [quantity,succeeds] of [[4,true],[0.25,false]]){
+    const api=await loadInventoryApi();const state=splitUnitPoolFixture();api.setState(state);
+    const result=await api.submitPoolSplit('POOL-UNIT',quantity,'kg',succeeds);
+    assert.equal(result.pools.length,1);assert.equal(result.stock.length,2);
+    assert.equal(result.stock.reduce((sum,item)=>sum+item.currentWeight,0),4000);
+    assert.equal(result.stock.reduce((sum,item)=>sum+item.cost,0),40000);
+    assert.equal(result.saves,succeeds?0:1);
+  }
+});
+test('returning an entire liquidation pool preserves its identity and one visible stock row',async()=>{
+  const api=await loadInventoryApi();const state=splitUnitPoolFixture();
+  state.stock.forEach(item=>{item.currentWeight=0;item.cost=0;});
+  state.inventoryPools[0].remainingWeight=0;state.inventoryPools[0].remainingCost=0;
+  state.liquidationBatches=[{id:'LB-RETURN',name:'Return pool',buyer:'Buyer',metal:'Silver',poolId:'POOL-UNIT',lines:state.stock.map(item=>({itemId:item.id,weight:item.netWeight,cost:item.payout,previousStatus:'Available',pooledAllocation:true,sourcePoolId:'POOL-UNIT'}))}];
+  api.setState(state);
+  const result=await api.returnWholeLiquidationBatch('LB-RETURN');
+  assert.equal(result.batches.length,0);assert.equal(result.pools.length,1);
+  assert.equal(result.pools[0].id,'POOL-UNIT');assert.equal(result.pools[0].remainingWeight,4000);
+  assert.equal(result.pools[0].remainingCost,40000);
+  assert.ok(result.stock.every(item=>item.inventoryPoolId==='POOL-UNIT'));
+  const html=api.renderInventory();
+  assert.equal((html.match(/data-inventory-pool-id="POOL-UNIT"/g)||[]).length,1);
+  assert.doesNotMatch(html,/data-inventory-move-id=/);
+  const selected=api.applyInventorySelection([{kind:'pool',id:'POOL-UNIT',checked:true}]);
+  assert.equal(selected.controls.inventory_split_pool.disabled,false);
 });
