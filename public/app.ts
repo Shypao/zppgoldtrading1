@@ -2845,8 +2845,7 @@ function selectedExistingPoolsForPooling(){
 }
 function inventoryPoolingSelection(){
   const items=selectedInventoryForPool(),pools=selectedExistingPoolsForPooling();
-  if(pools.length>1) return {items,pools,valid:false};
-  return {items,pools,valid:pools.length===1?items.length>=1:items.length>=2};
+  return {items,pools,valid:pools.length>=2||(pools.length===1?items.length>=1:items.length>=2)};
 }
 function inventoryPoolSplitSelection(){
   const pools=selectedExistingPoolsForPooling();
@@ -2912,7 +2911,7 @@ function mergeInventoryPoolRecords(pools,name=''){
   ]);
   target.name=String(name||'').trim()||target.name||`${composition.label} pool`;
   target.metal=composition.metal;target.karat=composition.karat;target.itemIds=items.map(item=>item.id);target.originalItems=originalItems;
-  target.originalWeight=originalWeight;target.weightAdjustment=weightAdjustment;target.originalCost=originalCost;target.mergedFromPoolIds=mergedFromPoolIds;target.mergedPoolHistory=mergedPoolHistory;target.onHold=false;target.updatedAt=new Date().toISOString();
+  target.originalWeight=originalWeight;target.weightAdjustment=weightAdjustment;target.originalCost=originalCost;target.mergedFromPoolIds=mergedFromPoolIds;target.mergedPoolHistory=mergedPoolHistory;target.onHold=false;target.inventoryStatus='Available';target.updatedAt=new Date().toISOString();
   items.forEach(item=>{item.inventoryPoolId=target.id;if(Number(item.currentWeight||0)>0)item.status='Available';});
   remapMergedPoolReferences(selectedIds,target.id);
   db.inventoryPools=db.inventoryPools.filter(pool=>!selectedIdSet.has(pool.id)||pool.id===target.id);
@@ -3007,22 +3006,59 @@ function restorePooledLiquidationLine(line){
   if(item.currentWeight>0&&['Liquidated','Refined','Sold'].includes(item.status)) item.status=line.previousStatus||'Available';
   return true;
 }
+let inventoryPoolSaving=false;
+async function withInventoryPoolSaving(operation){
+  if(inventoryPoolSaving)return false;
+  inventoryPoolSaving=true;
+  const states=Array.from(document.querySelectorAll?.('#inventory_pool_modal button,#inventory_pool_split_modal button')||[],button=>({button,disabled:button.disabled,text:button.textContent}));
+  states.forEach(({button})=>{button.disabled=true;if(button.type==='submit'||/createManualInventoryPool/.test(button.getAttribute?.('onclick')||''))button.textContent='Saving pool…';});
+  try{return await operation();}
+  finally{inventoryPoolSaving=false;states.forEach(({button,disabled,text})=>{button.disabled=disabled;button.textContent=text;});}
+}
+function snapshotInventoryPoolOperation(itemIds=[],poolIds=[]){
+  const pools=new Set(poolIds),items=new Set(itemIds);
+  db.inventoryPools.filter(pool=>pools.has(pool.id)).forEach(pool=>(pool.itemIds||[]).forEach(id=>items.add(id)));
+  const clone=record=>JSON.parse(JSON.stringify(record));
+  const history=records=>(records||[]).map(record=>pools.has(record.poolId)||Array.isArray(record.poolIds)||(record.lines||[]).some(line=>pools.has(line.sourcePoolId))?clone(record):record);
+  return {...db,stock:db.stock.map(item=>items.has(item.id)?clone(item):item),inventoryPools:db.inventoryPools.map(pool=>pools.has(pool.id)?clone(pool):pool),liquidationBatches:history(db.liquidationBatches),liquidations:history(db.liquidations)};
+}
+async function saveInventoryPoolChanges(before){
+  if(typeof location==='undefined'||!['http:','https:'].includes(location.protocol))return saveDB();
+  const accountId=currentUser?.id;
+  try{
+    const changes={stock:[],inventoryPools:[],liquidationBatches:[],liquidations:[]};let removedPoolIds=[];
+    for(const key of Object.keys(changes)){
+      const original=new Map((before[key]||[]).map(record=>[record.id,record]));
+      for(const record of db[key]||[]){const previous=original.get(record.id);if(previous!==record&&(!previous||JSON.stringify(previous)!==JSON.stringify(record)))changes[key].push(record);original.delete(record.id);}
+      if(key==='inventoryPools')removedPoolIds=Array.from(original.keys());else if(original.size)throw new Error('Pool changes cannot delete stock or transaction history');
+    }
+    const encoded=await encodeLiquidationTransferBody(JSON.stringify({revision:before._revision,changes,removedPoolIds}));
+    if(accountId!==currentUser?.id)return false;
+    const response=await fetch('/api/inventory-pool',{method:'POST',headers:{'Content-Type':'application/json'},body:encoded.body});
+    const result=await response.json().catch(()=>null);
+    if(!response.ok||!Number.isInteger(result?.revision))throw new Error(result?.error||'Could not confirm the pool change. Refresh before retrying.');
+    db._revision=Math.max(Number(db._revision||0),result.revision);return true;
+  }catch(error){toast(error.message||'Could not save the pool change');return false;}
+}
 function closeInventoryPoolModal(){ document.getElementById('inventory_pool_modal')?.remove(); }
 function openManualInventoryPoolModal(){
   if(!adminEditGuard()) return;
   const selection=inventoryPoolingSelection(),existingPool=selection.pools[0]||null;
   if(!selection.valid){toast(existingPool?'Select at least one unpooled item to add to this pool':'Select at least two unpooled items, or select one pool and more inventory');return;}
-  const items=[...(existingPool?inventoryPoolItems(existingPool):[]),...selection.items];
+  const items=[...selection.pools.flatMap(inventoryPoolItems),...selection.items];
   const weight=items.reduce((sum,item)=>sum+Number(item.currentWeight||0),0),cost=items.reduce((sum,item)=>sum+Number(item.cost||0),0);
   const nextId=existingPool?.id||nextSequenceId('POOL',db.inventoryPools),composition=inventoryPoolComposition(items);
   const modal=document.createElement('div');modal.id='inventory_pool_modal';modal.className='modal-backdrop';
-  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="inventory_pool_title"><div class="summary-modal-head"><div><div class="eyebrow">Manual inventory grouping</div><h2 id="inventory_pool_title">${existingPool?'Add inventory to':'Create'} ${esc(nextId)}</h2></div><button class="modal-close" onclick="closeInventoryPoolModal()" aria-label="Close">×</button></div><p class="move-confirmation-intro">${existingPool?'The selected records will be added to this pool, which remains one row in Stock Records.':'The selected records will become one Available pool in Stock Records.'} Their original purchase history remains traceable.</p><div class="form-grid"><div class="field"><label>Pool name (optional)</label><input id="inventory_pool_name" value="${esc(existingPool?.name||'')}" placeholder="${esc(composition.label)} pool"></div><div class="field"><label>Status after pooling</label><input value="${existingPool?.onHold?'On Hold':'Available'}" disabled></div><div class="field span-2"><label>Notes</label><input id="inventory_pool_notes" value="${esc(existingPool?.notes||'')}" placeholder="Optional"></div></div><div class="move-confirmation-summary"><div><span>${existingPool?'New records':'Selected records'}</span><strong>${selection.items.length}</strong></div><div><span>Pool contents</span><strong>${esc(composition.label)}</strong></div><div><span>Total weight</span><strong>${fmtWeight(weight)}</strong></div><div><span>Total cost</span><strong>${fmtMoneyExact(cost)}</strong></div></div><div class="table-wrap move-confirmation-items"><table><thead><tr><th>Item</th><th>Seller</th><th>Date</th><th class="num-head">Weight</th><th class="num-head">Cost</th></tr></thead><tbody>${items.map(item=>`<tr><td>${esc(item.metal)} ${esc(gradeLabel(item.metal,item.karat))}</td><td>${esc(item.customerName||'—')}</td><td>${fmtDate(item.date)}</td><td class="num">${fmtWeight(item.currentWeight)}</td><td class="num">${fmtMoneyExact(item.cost)}</td></tr>`).join('')}</tbody></table></div><div class="form-actions"><button class="btn secondary" onclick="closeInventoryPoolModal()">Cancel</button><button class="btn" onclick="createManualInventoryPool()">${existingPool?'Add to Pool':'Create Available Pool'}</button></div></div>`;
-  modal.addEventListener('click',event=>{if(event.target===modal)closeInventoryPoolModal();});document.body.appendChild(modal);
+  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="inventory_pool_title"><div class="summary-modal-head"><div><div class="eyebrow">Manual inventory grouping</div><h2 id="inventory_pool_title">${existingPool?'Add inventory to':'Create'} ${esc(nextId)}</h2></div><button class="modal-close" onclick="closeInventoryPoolModal()" aria-label="Close">×</button></div><p class="move-confirmation-intro">${existingPool?'The selected records will be added to this pool, which remains one row in Stock Records.':'The selected records will become one Available pool in Stock Records.'} Their original purchase history remains traceable.</p><div class="form-grid"><div class="field"><label>Pool name (optional)</label><input id="inventory_pool_name" value="${esc(existingPool?.name||'')}" placeholder="${esc(composition.label)} pool"></div><div class="field"><label>Status after pooling</label><input value="${existingPool?.onHold?'On Hold':'Available'}" disabled></div><div class="field span-2"><label>Notes</label><input id="inventory_pool_notes" value="${esc(existingPool?.notes||'')}" placeholder="Optional"></div></div><div class="move-confirmation-summary"><div><span>Selected rows</span><strong>${selection.items.length+selection.pools.length}</strong></div><div><span>Pool contents</span><strong>${esc(composition.label)}</strong></div><div><span>Total weight</span><strong>${fmtWeight(weight)}</strong></div><div><span>Total cost</span><strong>${fmtMoneyExact(cost)}</strong></div></div><div class="table-wrap move-confirmation-items"><table><thead><tr><th>Item</th><th>Seller</th><th>Date</th><th class="num-head">Weight</th><th class="num-head">Cost</th></tr></thead><tbody>${items.map(item=>`<tr><td>${esc(item.metal)} ${esc(gradeLabel(item.metal,item.karat))}</td><td>${esc(item.customerName||'—')}</td><td>${fmtDate(item.date)}</td><td class="num">${fmtWeight(item.currentWeight)}</td><td class="num">${fmtMoneyExact(item.cost)}</td></tr>`).join('')}</tbody></table></div><div class="form-actions"><button class="btn secondary" onclick="closeInventoryPoolModal()">Cancel</button><button class="btn" onclick="createManualInventoryPool()">${existingPool?'Add to Pool':'Create Available Pool'}</button></div></div>`;
+  modal.addEventListener('click',event=>{if(event.target===modal&&!inventoryPoolSaving)closeInventoryPoolModal();});document.body.appendChild(modal);
 }
-async function createManualInventoryPool(){
-  const selection=inventoryPoolingSelection(),existingPool=selection.pools[0]||null;
+async function createManualInventoryPool(){return withInventoryPoolSaving(()=>createManualInventoryPoolNow());}
+async function createManualInventoryPoolNow(){
+  const selection=inventoryPoolingSelection();let existingPool=selection.pools[0]||null;
   if(!selection.valid){closeInventoryPoolModal();toast('The pooling selection changed. Select the pool and inventory again.');return;}
-  const items=selection.items,beforeState=JSON.parse(JSON.stringify(db)),id=existingPool?.id||nextSequenceId('POOL',db.inventoryPools);
+  const items=selection.items,beforeState=snapshotInventoryPoolOperation(items.map(item=>item.id),selection.pools.map(pool=>pool.id));
+  if(selection.pools.length>1){existingPool=mergeInventoryPoolRecords(selection.pools,val('inventory_pool_name'));if(!existingPool){db=beforeState;toast('The selected pools changed. Review the selection again.');return;}}
+  const id=existingPool?.id||nextSequenceId('POOL',db.inventoryPools);
   const combinedItems=[...(existingPool?inventoryPoolItems(existingPool):[]),...items],composition=inventoryPoolComposition(combinedItems);
   const addedOriginalItems=items.map(item=>({itemId:item.id,originalWeight:roundWeight(item.currentWeight),originalCost:roundMoney(item.cost),statusAtPooling:item.status}));
   const addedWeight=roundWeight(addedOriginalItems.reduce((sum,item)=>sum+item.originalWeight,0)),addedCost=roundMoney(addedOriginalItems.reduce((sum,item)=>sum+item.originalCost,0));
@@ -3033,8 +3069,8 @@ async function createManualInventoryPool(){
   pool.originalWeight=roundWeight(Number(pool.originalWeight||0)+addedWeight);pool.originalCost=roundMoney(Number(pool.originalCost||0)+addedCost);
   pool.notes=val('inventory_pool_notes').trim();pool.updatedAt=new Date().toISOString();
   items.forEach(item=>{item.inventoryPoolId=id;item.status=onHold?'On Hold':'Available';});if(!existingPool)db.inventoryPools.push(pool);syncInventoryPool(pool);
-  if(!await saveDB()){db=beforeState;render();toast('The inventory pool was not created');return;}
-  inventoryMoveSelection.clear();inventoryPoolRowSelection.clear();closeInventoryPoolModal();render();toast(existingPool?`${items.length} ${items.length===1?'item':'items'} added to ${id}`:`${id} created from ${items.length} selected items`);
+  if(!await saveInventoryPoolChanges(beforeState)){db=beforeState;render();toast('The inventory pool was not created');return;}
+  inventoryMoveSelection.clear();inventoryPoolRowSelection.clear();closeInventoryPoolModal();render();toast(selection.pools.length>1?`${selection.pools.length} pools combined into ${id}`:existingPool?`${items.length} ${items.length===1?'item':'items'} added to ${id}`:`${id} created from ${items.length} selected items`);
 }
 async function toggleInventoryPoolHold(id){
   const pool=db.inventoryPools.find(item=>item.id===id);if(!pool||inventoryPoolStatus(pool)==='FULLY LIQUIDATED'||!adminEditGuard())return;
@@ -3771,7 +3807,7 @@ function openInventoryPoolSplitModal(id){
     <div class="form-grid"><div class="field"><label for="inventory_pool_split_weight">Quantity to split</label><input id="inventory_pool_split_weight" data-unit="g" type="number" inputmode="decimal" min="0.01" max="${roundWeight(Number(snapshot.weight)-0.01)}" step="0.01" required value="${roundWeight(Number(snapshot.weight)/2)}" oninput="updateInventoryPoolSplitCostPreview()"><span class="hint">The original pool keeps the remaining weight.</span></div><div class="field"><label for="inventory_pool_split_unit">Unit</label><select id="inventory_pool_split_unit" onchange="changeInventoryPoolSplitUnit()"><option value="g">g</option><option value="kg">kg</option></select></div><div class="field"><label for="inventory_pool_split_cost">Cost of split pool (PHP)</label><input id="inventory_pool_split_cost" type="text" inputmode="decimal" required value="${formatSplitMoneyInput(Number(snapshot.cost||0)*0.5)}" oninput="updateSplitCostPair(this)" onblur="formatSplitMoneyInputElement(this)"></div><div class="field"><label for="inventory_pool_split_remaining_cost">Cost kept on original pool (PHP)</label><input id="inventory_pool_split_remaining_cost" type="text" inputmode="decimal" required value="${formatSplitMoneyInput(Number(snapshot.cost||0)*0.5)}" oninput="updateSplitCostPair(this)" onblur="formatSplitMoneyInputElement(this)"></div></div><span class="hint">Edit either cost and the other one will auto-fill so both costs always equal ${fmtMoneyExact(snapshot.cost)}.</span>
     <div class="form-actions"><button type="button" class="btn secondary" onclick="closeInventoryPoolSplitModal()">Cancel</button><button type="submit" class="btn">Split Pool</button></div>
   </form>`;
-  modal.addEventListener('click',event=>{if(event.target===modal)closeInventoryPoolSplitModal();});document.body.appendChild(modal);document.getElementById('inventory_pool_split_weight')?.focus();
+  modal.addEventListener('click',event=>{if(event.target===modal&&!inventoryPoolSaving)closeInventoryPoolSplitModal();});document.body.appendChild(modal);document.getElementById('inventory_pool_split_weight')?.focus();
 }
 function inventoryPoolSplitWeight(){
   const unit=document.getElementById('inventory_pool_split_unit')?.value||'g';
@@ -3818,15 +3854,16 @@ function splitInventoryPool(pool,splitWeight,customSplitCost,customRemainderCost
   db.stock.push(...splitItems);db.inventoryPools.push(newPool);syncInventoryPool(pool);syncInventoryPool(newPool);
   return {pool:newPool,items:splitItems};
 }
-async function confirmInventoryPoolSplit(event){
+async function confirmInventoryPoolSplit(event){event?.preventDefault();return withInventoryPoolSaving(()=>confirmInventoryPoolSplitNow());}
+async function confirmInventoryPoolSplitNow(event){
   event?.preventDefault();if(!adminEditGuard())return;
   const poolId=document.getElementById('inventory_pool_split_modal')?.dataset?.poolId||editingInventoryPoolId;
   const pool=db.inventoryPools.find(record=>record.id===poolId);
   if(!pool){closeInventoryPoolSplitModal();return;}
   const splitCost=Number(String(document.getElementById('inventory_pool_split_cost')?.value||'').replace(/,/g,'')),remainingCost=Number(String(document.getElementById('inventory_pool_split_remaining_cost')?.value||'').replace(/,/g,''));
-  const beforeState=JSON.parse(JSON.stringify(db)),result=splitInventoryPool(pool,inventoryPoolSplitWeight(),splitCost,remainingCost);
+  const beforeState=snapshotInventoryPoolOperation([], [pool.id]),result=splitInventoryPool(pool,inventoryPoolSplitWeight(),splitCost,remainingCost);
   if(!result){db=beforeState;toast('Enter a valid weight and make sure both costs add up to the original pool cost');return;}
-  if(!await saveDB()){db=beforeState;render();toast('The pool was not split');return;}
+  if(!await saveInventoryPoolChanges(beforeState)){db=beforeState;render();toast('The pool was not split');return;}
   closeInventoryPoolSplitModal();closeAdminEditModal();editingInventoryPoolId=null;render();toast(`${fmtWeight(result.pool.remainingWeight)} kept in the new split pool`);
 }
 let editingInventoryId=null;

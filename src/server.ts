@@ -941,6 +941,83 @@ class PurchaseSaveError extends Error {
   constructor(message: string, status: number) { super(message); this.status = status; }
 }
 
+async function readCompactLedgerBody(request: IncomingMessage): Promise<unknown> {
+  let body:unknown;
+        body = await readJsonBody(request);
+        if (body && typeof body === 'object' && !Array.isArray(body) && ('compression' in body || 'data' in body)) {
+          const envelope = body as Record<string,unknown>;
+          if (Object.keys(envelope).length !== 2 || envelope.compression !== 'gzip-base64' || typeof envelope.data !== 'string' || !envelope.data.length || envelope.data.length > 10_000_000 ||
+              envelope.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(envelope.data)) throw new Error('Invalid envelope');
+          const compressed = Buffer.from(envelope.data,'base64');
+          if (compressed.toString('base64') !== envelope.data) throw new Error('Invalid envelope');
+          body = JSON.parse(gunzipSync(compressed,{maxOutputLength:10_000_000}).toString('utf8'));
+        }
+  return body;
+}
+
+async function saveInventoryPoolPatch(body: Record<string,any>): Promise<{ok:boolean;revision:number}> {
+  const stores=['stock','inventoryPools','liquidationBatches','liquidations'] as const;
+  const invalid=(message:string):never=>{throw new PurchaseSaveError(message,400);};
+  const changes=body.changes,removed=body.removedPoolIds;
+  if(!Number.isInteger(body.revision)||body.revision<0||!changes||typeof changes!=='object'||Array.isArray(changes)||Object.keys(changes).length!==stores.length||Object.keys(changes).some(key=>!stores.includes(key as typeof stores[number]))||stores.some(key=>!Array.isArray(changes[key]))||!changes.stock.length||!changes.inventoryPools.length||!Array.isArray(removed)||removed.some(id=>typeof id!=='string'||!id)||new Set(removed).size!==removed.length)invalid('Invalid pool change');
+  for(const key of stores){
+    const ids=new Set<string>();
+    for(const record of changes[key]){
+      if(!record||typeof record!=='object'||Array.isArray(record)||typeof record.id!=='string'||!record.id||ids.has(record.id)||(key==='inventoryPools'&&removed.includes(record.id)))invalid('Pool records require unique IDs');
+      ids.add(record.id);
+    }
+  }
+  const dependencies=['stock','inventoryPools','liquidationBatches','liquidations','refiningBatches','retailSales'] as const;
+  const started=performance.now();
+  const rows=await dbAll<LedgerStoredRow>([...dependencies.map(key=>`SELECT '${key}' AS store,id,data FROM ${tableMap[key]}`),"SELECT 'settings' AS store,key AS id,value AS data FROM settings WHERE key='ledger_revision'"].join(' UNION ALL '));
+  const readAt=performance.now(),current=ledgerStateFromRows(rows);
+  if(current._revision!==body.revision)throw new PurchaseSaveError('The ledger changed. Refresh before pooling or splitting again.',409);
+  const next={...current};
+  const without=(record:LedgerRecord,fields:string[])=>Object.fromEntries(Object.entries(record).filter(([key])=>!fields.includes(key)));
+  const stockById=new Map(current.stock.map(item=>[item.id,item]));
+  const stockFields=['inventoryPoolId','status','currentWeight','cost','inventoryWeightAdjustment'];
+  const splitFields=[...stockFields,'id','netWeight','payout','inventorySplitFromId','inventorySplitAt','remarks'];
+  for(const item of changes.stock as LedgerRecord[]){
+    if(['currentWeight','cost'].some(field=>typeof item[field]!=='number'||!Number.isFinite(item[field])||Number(item[field])<0))invalid('Invalid pool inventory balance');
+    if(item.inventoryWeightAdjustment!==undefined&&(typeof item.inventoryWeightAdjustment!=='number'||!Number.isFinite(item.inventoryWeightAdjustment)||item.inventoryWeightAdjustment<0))invalid('Invalid pool weight adjustment');
+    const original=stockById.get(item.id);
+    if(original){
+      if(!isDeepStrictEqual(without(item,stockFields),without(original,stockFields)))invalid('Pool changes cannot alter purchase history');
+    }else{
+      const source=stockById.get(String(item.inventorySplitFromId??''));
+      if(!source||typeof item.netWeight!=='number'||item.netWeight<=0||Number(item.netWeight)!==Number(item.currentWeight)||Number(item.payout)!==Number(item.cost)||!isDeepStrictEqual(without(item,splitFields),without(source,splitFields)))invalid('New inventory must trace to a split source');
+    }
+  }
+  for(const key of ['liquidationBatches','liquidations'] as const){
+    const originals=new Map(current[key].map(record=>[record.id,record]));
+    const stripTrace=(record:LedgerRecord)=>({...without(record,['poolId','poolIds','originalPoolId','lines']),lines:(Array.isArray(record.lines)?record.lines as LedgerRecord[]:[]).map(line=>without(line,['sourcePoolId','originalSourcePoolId']))});
+    for(const record of changes[key] as LedgerRecord[]){
+      const original=originals.get(record.id);
+      if(!original||!isDeepStrictEqual(stripTrace(record),stripTrace(original)))invalid('Pool changes cannot alter transaction history');
+    }
+  }
+  for(const pool of changes.inventoryPools as LedgerRecord[])if(['originalWeight','originalCost','remainingWeight','remainingCost'].some(field=>typeof pool[field]!=='number'||!Number.isFinite(pool[field])||Number(pool[field])<0)||Number(pool.originalWeight)<=0)invalid('Invalid pool balance');
+  const poolIds=new Set(current.inventoryPools.map(pool=>pool.id));
+  if(removed.some((id:string)=>!poolIds.has(id)))invalid('A source pool no longer exists');
+  for(const key of stores){
+    const patches=new Map<string,LedgerRecord>((changes[key] as LedgerRecord[]).map(record=>[record.id,record]));
+    next[key]=current[key].filter(record=>key!=='inventoryPools'||!removed.includes(record.id)).map(record=>{const patch=patches.get(record.id);patches.delete(record.id);return patch||record;}).concat([...patches.values()]);
+  }
+  for(const field of ['currentWeight','cost']){
+    const total=(records:LedgerRecord[])=>records.reduce((sum,item)=>sum+Number(item[field]||0),0);
+    if(Math.abs(total(next.stock)-total(current.stock))>(field==='cost'?.011:.005))invalid('Pooling and splitting must preserve total weight and cost');
+  }
+  try{validateLedgerIntegrity(next);}catch(error){invalid(error instanceof Error?error.message:'Invalid pool change');}
+  const validateAt=performance.now();
+  const statements:SqlStatement[]=[{sql:"INSERT INTO settings (key,value) SELECT 'inventory_pool_revision_guard',NULL WHERE CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER) != ?",args:[body.revision]}];
+  for(const key of stores)if(changes[key].length)statements.push({sql:`INSERT INTO ${tableMap[key]} (id,data) SELECT json_extract(value,'$.id'),value FROM json_each(?) WHERE 1 ON CONFLICT(id) DO UPDATE SET data=excluded.data`,args:[JSON.stringify(changes[key])]});
+  if(removed.length)statements.push({sql:'DELETE FROM inventory_pools WHERE id IN (SELECT value FROM json_each(?))',args:[JSON.stringify(removed)]});
+  statements.push({sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(body.revision+1)]});
+  try{await dbBatch(statements);}catch(error){if(/constraint|inventory_pool_revision_guard/i.test(String(error)))throw new PurchaseSaveError('The ledger changed. Refresh before pooling or splitting again.',409);throw error;}
+  console.info('inventory_pool_timing',JSON.stringify({readMs:Math.round(readAt-started),validateMs:Math.round(validateAt-readAt),writeMs:Math.round(performance.now()-validateAt),stockRows:changes.stock.length,poolRows:changes.inventoryPools.length,statements:statements.length}));
+  return {ok:true,revision:body.revision+1};
+}
+
 async function transferToLiquidation(body: Record<string, any>): Promise<{ok: boolean; revision: number}> {
   const stores = ['stock','inventoryPools','liquidationBatches'] as const;
   const changes = body.changes;
@@ -1486,19 +1563,19 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       console.info('client_timing',JSON.stringify(Object.fromEntries(fields.map(key => [key,timing[key]]))));
       return sendJson(response,202,{ok:true});
     }
+    if(request.method==='POST'&&url.pathname==='/api/inventory-pool'){
+      if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
+      let body:unknown;
+      try{body=await readCompactLedgerBody(request);}catch{return sendJson(response,400,{error:'Invalid pool change'});}
+      if(!body||typeof body!=='object'||Array.isArray(body))return sendJson(response,400,{error:'Invalid pool change'});
+      try{return sendJson(response,200,await saveInventoryPoolPatch(body as Record<string,any>));}
+      catch(error){if(error instanceof PurchaseSaveError)return sendJson(response,error.status,{error:error.message});throw error;}
+    }
     if (request.method === 'POST' && url.pathname === '/api/liquidation-transfer') {
       if (user!.role !== 'admin') return sendJson(response,403,{error:'Administrator access required'});
       let body: unknown;
       try {
-        body = await readJsonBody(request);
-        if (body && typeof body === 'object' && !Array.isArray(body) && ('compression' in body || 'data' in body)) {
-          const envelope = body as Record<string,unknown>;
-          if (Object.keys(envelope).length !== 2 || envelope.compression !== 'gzip-base64' || typeof envelope.data !== 'string' || !envelope.data.length || envelope.data.length > 10_000_000 ||
-              envelope.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(envelope.data)) throw new Error('Invalid envelope');
-          const compressed = Buffer.from(envelope.data,'base64');
-          if (compressed.toString('base64') !== envelope.data) throw new Error('Invalid envelope');
-          body = JSON.parse(gunzipSync(compressed,{maxOutputLength:10_000_000}).toString('utf8'));
-        }
+        body = await readCompactLedgerBody(request);
       } catch {
         // Decode failures can contain input fragments; never log their errors.
         return sendJson(response,400,{error:'Invalid liquidation transfer'});

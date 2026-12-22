@@ -1529,6 +1529,7 @@ test('Select all and checkbox changes keep multiple visible pools and individual
   assert.deepEqual(Array.from(all.pools), ['POOL-A', 'POOL-B']);
   assert.ok(all.poolInputs.every(input => input.checked));
   assert.equal(all.controls.inventory_split_pool.disabled, true);
+  assert.equal(all.controls.inventory_pool_selected.disabled,false,'Pool accepts two existing pools together with individual stock');
   const toggled = api.applyInventorySelection([{ kind: 'pool', id: 'POOL-A', checked: false }, { kind: 'pool', id: 'POOL-A', checked: true }]);
   assert.equal(toggled.renders, 0);
   assert.deepEqual(Array.from(toggled.pools), ['POOL-B', 'POOL-A']);
@@ -1687,7 +1688,7 @@ test('an existing pool can be checked with matching inventory and remains one po
   const modal = api.openExtendPool('POOL-0003', ['new-silver']);
 
   assert.match(modal, /Add inventory to POOL-0003/);
-  assert.match(modal, /New records<\/span><strong>1/);
+  assert.match(modal, /Selected rows<\/span><strong>2/);
   assert.match(modal, /1500\.00 g/);
   assert.match(modal, /PHP 150,000\.00/);
   assert.match(modal, />Add to Pool</);
