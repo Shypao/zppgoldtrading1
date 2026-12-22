@@ -1307,10 +1307,9 @@ test('inventory displays a pool as one available row with combined weight and co
   assert.match(editModal, /id="edit_pool_weight"/);
   assert.match(editModal, /id="edit_pool_cost"/);
   assert.match(editModal, /id="edit_pool_remarks"/);
-  assert.match(editModal, /Pool items/);
-  assert.match(editModal, /Original records · 2/);
+  assert.doesNotMatch(editModal, /Pool items|Original records/);
   assert.doesNotMatch(editModal, /data-pool-return-item-id|Return selected to Inventory/);
-  assert.match(editModal, /returnSelectedPoolItemsToInventory\(true\)[^>]*>Return entire pool to Inventory/);
+  assert.doesNotMatch(editModal, /Return entire pool|returnSelectedPoolItemsToInventory/);
 
   const liquidationModal = api.openPoolLiquidation('POOL-0003');
   assert.match(liquidationModal, /Liquidation destination/);
@@ -1834,7 +1833,7 @@ test('same-purity pool counts as one liquidation item and preserves source alloc
   assert.match(breakdown, /8\.00 g/);
   const html = api.openPoolEdit('POOL-CUSTOM');
   assert.match(html, /<h3>Pool item<\/h3>/);
-  assert.match(html, /<details><summary>Original records/);
+  assert.doesNotMatch(html, /Original records|Return entire pool/);
 });
 
 test('weight dropdown separates karats and quantity breakdown filters to the selected karat', async () => {

@@ -22,7 +22,7 @@ test('Pool and Split use compact atomic writes, including two selected existing 
   const move=async(operation,{ok=true,pause=false}={})=>{
    const snapshot=await state(),sent=[];let release,started;const waiting=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{started=resolve;});
    const fields={inventory_pool_name:{value:'Silver pool'},inventory_pool_notes:{value:''},inventory_pool_split_modal:{dataset:{poolId:'POOL-0001'},remove(){}},inventory_pool_split_weight:{value:'0.25',dataset:{unit:'kg'}},inventory_pool_split_unit:{value:'kg'},inventory_pool_split_cost:{value:'2500'},inventory_pool_split_remaining_cost:{value:'37500'}};
-   const context=vm.createContext({console,location:{protocol:'https:'},document:{querySelectorAll:()=>[],getElementById:id=>fields[id]||null},fetch:async(url,options)=>{
+   const context=vm.createContext({console,confirm:()=>true,location:{protocol:'https:'},document:{querySelectorAll:()=>[],getElementById:id=>fields[id]||null},fetch:async(url,options)=>{
     assert.equal(url,'/api/inventory-pool','must not upload the complete ledger');const body=JSON.parse(options.body);sent.push({body,bytes:Buffer.byteLength(options.body)});started();if(pause)await waiting;
     const response=ok?await request(url,'POST',body,admin.cookie):{status:409,json:{error:'Ledger changed'}};sent.at(-1).status=response.status;return {ok:response.status===200,status:response.status,json:async()=>response.json};
    }});
@@ -66,5 +66,76 @@ test('Pool and Split use compact atomic writes, including two selected existing 
   const zipped={compression:'gzip-base64',data:gzipSync(JSON.stringify(body)).toString('base64')};
   const raced=await Promise.all([post(zipped),post(body)]);assert.deepEqual(raced.map(x=>x.status).sort(),[200,409]);
   assert.match(log,/inventory_pool_timing/);
+  // Undo metadata survives a new request and exposes no stored inventory snapshots.
+  const metadata=async()=>(await request('/api/inventory-pool','GET',undefined,admin.cookie)).json.undo;
+  assert.equal((await request('/api/inventory-pool','GET',undefined,staff.cookie)).status,403);
+  let undo=await metadata();
+  assert.deepEqual(Object.keys(undo).sort(),['createdAt','id','kind']);
+  current=await state();
+  assert.equal((await post({action:'undo',operationId:undo.id,revision:current._revision})).status,200);
+  assert.equal(await metadata(),null);
+  // A real Pool followed by unrelated buying data can be undone after refresh.
+  result=await move("inventoryMoveSelection.add('old-1');inventoryMoveSelection.add('old-2');await createManualInventoryPool();");
+  assert.equal(result.sent[0].status,200);undo=await metadata();assert.equal(undo.kind,'pool');
+  current=await state();current.stock.push(item('later-purchase',5,500));
+  assert.equal((await request('/api/state','PUT',current,admin.cookie)).status,200);
+  result=await move(`acceptInventoryPoolUndo(${JSON.stringify(undo)});await undoLastInventoryPool();`);
+  assert.equal(result.sent[0].status,200,JSON.stringify(result.sent));
+  assert.equal(result.after.inventoryPools.length,1);
+  assert.equal(result.after.stock.find(x=>x.id==='old-1').inventoryPoolId,undefined);
+  assert.equal(result.after.stock.find(x=>x.id==='old-2').inventoryPoolId,undefined);
+  assert.equal(result.after.stock.find(x=>x.id==='later-purchase').cost,500);
+  assert.equal(result.local.inventoryPools.length,1);assert.equal(await metadata(),null);
+  assert.equal((await post({action:'undo',operationId:undo.id,revision:result.after._revision})).status,409,'Undo is applied once');
+  // Undo Split deletes the new pool AND its synthetic stock rows and restores source balances.
+  const beforeSplit=await state();
+  result=await move("inventorySplitCostOverridden=false;updateInventoryPoolSplitCostPreview();await confirmInventoryPoolSplit();");
+  assert.equal(result.sent[0].status,200);undo=await metadata();assert.equal(undo.kind,'split');
+  assert.ok(result.after.stock.length>beforeSplit.stock.length);
+  current=await state();current.stock.find(x=>x.id==='old-4999').remarks='Unrelated edit after split';
+  assert.equal((await request('/api/state','PUT',current,admin.cookie)).status,200);
+  result=await move(`acceptInventoryPoolUndo(${JSON.stringify(undo)});await undoLastInventoryPool();`);
+  assert.equal(result.sent[0].status,200,JSON.stringify(result.sent));
+  assert.equal(result.after.stock.length,beforeSplit.stock.length);
+  assert.equal(result.local.stock.length,beforeSplit.stock.length);
+  assert.ok(result.after.stock.every(x=>!x.inventorySplitFromId||beforeSplit.stock.some(old=>old.id===x.id)));
+  assert.deepEqual(result.after.inventoryPools,beforeSplit.inventoryPools);
+  assert.equal(result.after.stock.find(x=>x.id==='a').currentWeight,beforeSplit.stock.find(x=>x.id==='a').currentWeight);
+  assert.equal(result.after.stock.find(x=>x.id==='a').cost,beforeSplit.stock.find(x=>x.id==='a').cost);
+  assert.equal(result.after.stock.find(x=>x.id==='old-4999').remarks,'Unrelated edit after split');
+  // Undo of a combined pair restores both pool identities and memberships.
+  result=await move("inventorySplitCostOverridden=false;updateInventoryPoolSplitCostPreview();await confirmInventoryPoolSplit();");
+  const beforeCombine=await state();
+  result=await move("inventoryPoolRowSelection.add('POOL-0001');inventoryPoolRowSelection.add('POOL-0002');await createManualInventoryPool();");
+  let combinedUndo=await metadata();assert.equal(result.after.inventoryPools.length,1);
+  result=await move(`acceptInventoryPoolUndo(${JSON.stringify(combinedUndo)});await undoLastInventoryPool();`);
+  assert.equal(result.sent[0].status,200,JSON.stringify(result.sent));
+  assert.deepEqual(result.after.inventoryPools,beforeCombine.inventoryPools);
+  for(const pool of beforeCombine.inventoryPools)for(const id of pool.itemIds)assert.equal(result.after.stock.find(x=>x.id===id).inventoryPoolId,pool.id);
+  // A new transaction that references the pool blocks deletion, even without a balance edit.
+  result=await move("inventoryMoveSelection.add('old-5');inventoryMoveSelection.add('old-6');await createManualInventoryPool();");
+  const usedUndo=await metadata();current=await state();
+  const usedPool=current.inventoryPools.find(x=>x.itemIds.includes('old-5'));
+  current.liquidations.push({id:'new-reference',metal:'Silver',lines:[{itemId:'old-5',weight:1,cost:100,pooledAllocation:true,sourcePoolId:usedPool.id}]});
+  assert.equal((await request('/api/state','PUT',current,admin.cookie)).status,200);
+  current=await state();
+  assert.equal((await post({action:'undo',operationId:usedUndo.id,revision:current._revision})).status,409);
+  // Changed source records block Undo; a stale operation ID cannot undo a newer Pool.
+  result=await move("inventoryMoveSelection.add('old-3');inventoryMoveSelection.add('old-4');await createManualInventoryPool();");
+  const latest=await metadata();current=await state();
+  assert.equal((await post({action:'undo',operationId:undo.id,revision:current._revision})).status,409);
+  current.stock.find(x=>x.id==='old-3').remarks='Edited after pooling';
+  assert.equal((await request('/api/state','PUT',current,admin.cookie)).status,200);
+  current=await state();const blockedSnapshot=JSON.stringify(current);
+  assert.equal((await post({action:'undo',operationId:latest.id,revision:current._revision})).status,409);
+  assert.equal(JSON.stringify(await state()),blockedSnapshot);
+  result=await move("inventoryMoveSelection.add('old-7');inventoryMoveSelection.add('old-8');await createManualInventoryPool();");
+  const concurrentUndo=await metadata();current=await state();
+  const undoBody={action:'undo',operationId:concurrentUndo.id,revision:current._revision};
+  const undoRaces=await Promise.all([post(undoBody),post(undoBody)]);
+  assert.deepEqual(undoRaces.map(x=>x.status).sort(),[200,409]);
+  assert.equal(await metadata(),null);
+
+
  }finally{child?.kill();if(child)await new Promise(resolve=>child.once('exit',resolve));await rm(dir,{recursive:true,force:true});}
 });

@@ -313,6 +313,7 @@ function allowedTabs() { return TABS.filter(tab => isAdmin() || (!tab.permission
 function showLogin() {
     invalidateBuyingDraftRequests();
     currentUser = null;
+    inventoryPoolUndo = null;
     document.getElementById('appShell')?.classList.add('is-hidden');
     document.getElementById('loginScreen')?.classList.remove('is-hidden');
 }
@@ -776,6 +777,8 @@ function boot() {
     nav.innerHTML = allowedTabs().map(t => `<button data-tab="${t.id}" class="${t.id === currentTab ? 'active' : ''}" onclick="goTab('${t.id}')"><span class="dot"></span>${t.label}</button>`).join('');
     document.getElementById('pageDate').textContent = fmtDate(todayStr());
     render();
+    if (currentTab === 'inventory')
+        loadInventoryPoolUndo();
 }
 function goTab(id) {
     if (!allowedTabs().some(tab => tab.id === id))
@@ -789,6 +792,8 @@ function goTab(id) {
     }
     if (id === 'users')
         loadUserAccounts();
+    if (id === 'inventory')
+        loadInventoryPoolUndo();
 }
 function render() {
     const titles = {
@@ -3917,10 +3922,70 @@ function restorePooledLiquidationLine(line) {
     return true;
 }
 let inventoryPoolSaving = false;
+let inventoryPoolUndo = null;
+let inventoryPoolUndoRequest = 0;
+function inventoryPoolUndoLabel() { return inventoryPoolUndo ? `Undo last ${inventoryPoolUndo.kind === 'split' ? 'Split' : 'Pool'}` : 'Undo last Pool / Split'; }
+function syncInventoryPoolUndoButton() {
+    const button = document.getElementById('inventory_pool_undo');
+    if (button) {
+        button.disabled = inventoryPoolSaving || !inventoryPoolUndo;
+        button.textContent = inventoryPoolUndoLabel();
+    }
+}
+function acceptInventoryPoolUndo(undo) {
+    inventoryPoolUndoRequest++;
+    inventoryPoolUndo = undo && typeof undo.id === 'string' && ['pool', 'split'].includes(undo.kind) ? undo : null;
+    syncInventoryPoolUndoButton();
+}
+async function loadInventoryPoolUndo() {
+    acceptInventoryPoolUndo(null);
+    if (!isAdmin() || typeof fetch !== 'function' || typeof location === 'undefined' || !['http:', 'https:'].includes(location.protocol))
+        return;
+    const accountId = currentUser?.id, requestId = inventoryPoolUndoRequest;
+    try {
+        const response = await fetch('/api/inventory-pool');
+        const result = await response.json();
+        if (response.ok && accountId === currentUser?.id && requestId === inventoryPoolUndoRequest)
+            acceptInventoryPoolUndo(result.undo);
+    }
+    catch { }
+}
+async function undoLastInventoryPool() {
+    if (!adminEditGuard() || !inventoryPoolUndo || inventoryPoolSaving)
+        return;
+    const undo = inventoryPoolUndo, accountId = currentUser?.id, when = undo.createdAt ? ` (${fmtDateTime(undo.createdAt)})` : '';
+    if (!confirm(undo.kind === 'split' ? `Undo the last Split${when}? Restore the original pool weight and cost and remove the new split pool.` : `Undo the last Pool${when}? Restore the records and pools as they were before pooling.`))
+        return;
+    return withInventoryPoolSaving(async () => {
+        try {
+            const response = await fetch('/api/inventory-pool', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'undo', operationId: undo.id, revision: db._revision }) });
+            const result = await response.json().catch(() => null);
+            if (!response.ok || !Number.isInteger(result?.revision) || !result?.changes)
+                throw new Error(result?.error || 'Could not confirm Undo. Refresh before retrying.');
+            if (accountId !== currentUser?.id)
+                return;
+            for (const key of ['stock', 'inventoryPools', 'liquidationBatches', 'liquidations']) {
+                const removed = new Set(key === 'stock' ? result.removedStockIds : key === 'inventoryPools' ? result.removedPoolIds : []);
+                const patches = new Map(result.changes[key].map(record => [record.id, record]));
+                db[key] = db[key].filter(record => !removed.has(record.id)).map(record => { const replacement = patches.get(record.id); patches.delete(record.id); return replacement || record; }).concat(Array.from(patches.values()));
+            }
+            db._revision = result.revision;
+            acceptInventoryPoolUndo(null);
+            inventoryMoveSelection.clear();
+            inventoryPoolRowSelection.clear();
+            render();
+            toast(undo.kind === 'split' ? 'Split undone; the original pool balance is restored' : 'Pool undone; the previous records are restored');
+        }
+        catch (error) {
+            toast(error.message || 'Could not undo the pool change');
+        }
+    });
+}
 async function withInventoryPoolSaving(operation) {
     if (inventoryPoolSaving)
         return false;
     inventoryPoolSaving = true;
+    syncInventoryPoolUndoButton();
     const states = Array.from(document.querySelectorAll?.('#inventory_pool_modal button,#inventory_pool_split_modal button') || [], button => ({ button, disabled: button.disabled, text: button.textContent }));
     states.forEach(({ button }) => { button.disabled = true; if (button.type === 'submit' || /createManualInventoryPool/.test(button.getAttribute?.('onclick') || ''))
         button.textContent = 'Saving pool…'; });
@@ -3930,6 +3995,7 @@ async function withInventoryPoolSaving(operation) {
     finally {
         inventoryPoolSaving = false;
         states.forEach(({ button, disabled, text }) => { button.disabled = disabled; button.textContent = text; });
+        syncInventoryPoolUndoButton();
     }
 }
 function snapshotInventoryPoolOperation(itemIds = [], poolIds = []) {
@@ -3967,6 +4033,7 @@ async function saveInventoryPoolChanges(before) {
         if (!response.ok || !Number.isInteger(result?.revision))
             throw new Error(result?.error || 'Could not confirm the pool change. Refresh before retrying.');
         db._revision = Math.max(Number(db._revision || 0), result.revision);
+        acceptInventoryPoolUndo(result.undo);
         return true;
     }
     catch (error) {
@@ -4898,7 +4965,7 @@ function renderInventory() {
 
   <section class="block" id="inventory_stock_list">
     <div class="inventory-stock-head"><div><h2 class="block-title">Stock records</h2><p class="form-note">${inventorySearch ? `${rows.length} matching record${rows.length === 1 ? '' : 's'}` : activeFilterLabels.length ? `Showing: ${activeFilterLabels.map(esc).join(' · ')}` : 'Showing all records'} across ${inventoryDateLabel()}.</p></div><div class="inventory-stock-tools"><div class="field inventory-stock-search"><label for="inventory_stock_search">Search stock records</label><input id="inventory_stock_search" type="search" autocomplete="off" value="${esc(inventorySearch)}" placeholder="Customer, date, metal, karat, or status" oninput="updateInventorySearch(this.value)"></div><div class="field inventory-stock-sort"><label for="inventory_stock_sort">Transaction date</label><select id="inventory_stock_sort" onchange="updateInventorySort(this.value)"><option value="newest" ${inventorySort === 'newest' ? 'selected' : ''}>Newest to oldest</option><option value="oldest" ${inventorySort === 'oldest' ? 'selected' : ''}>Oldest to newest</option></select></div><button class="btn secondary small" onclick="openInventoryFilterModal()">Change filters</button></div></div>
-    ${isAdmin() ? `<div class="inventory-action-panel"><div class="inventory-action-status"><strong>${percentagePool.length} eligible ${inventorySelectedDate === 'All' ? 'across all dates' : 'on this date'}</strong><span><span id="inventory_liq_count">${selectedMoveCount}</span> inventory item${selectedMoveCount === 1 ? '' : 's'} selected<span id="inventory_selected_pool_count">${selectedPoolCount ? ` · ${selectedPoolCount} pool${selectedPoolCount === 1 ? '' : 's'} selected` : ''}</span>${percentagePool.length ? '' : ' · change the filters'}</span>${selectedGradeCounts.size ? `<div class="inventory-selection-chips">${Array.from(selectedGradeCounts.entries()).map(([grade, count]) => `<span>${esc(grade)} · ${count}</span>`).join('')}</div>` : ''}</div><div class="inventory-action-buttons"><div class="inventory-selection-actions" role="group" aria-label="Select inventory"><button class="btn secondary small" onclick="selectAllVisibleInventory()">Select all shown</button><button class="btn secondary small" onclick="selectAllLowKaratGold()">Select low-karat Gold</button><button class="btn secondary small" id="inventory_clear_selected" onclick="clearInventorySelection()" ${selectedMoveCount || selectedPoolCount ? '' : 'disabled'}>Clear</button></div><div class="inventory-bulk-category" role="group" aria-label="Change category"><select id="inventory_bulk_status" aria-label="Category for selected inventory" onchange="inventoryBulkStatus=this.value">${['Available', 'For Refining', 'On Hold'].map(status => `<option ${inventoryBulkStatus === status ? 'selected' : ''}>${status}</option>`).join('')}</select><button class="btn secondary small" id="inventory_apply_category" onclick="categorizeCheckedInventory()" ${selectedMoveCount || selectedPoolCount ? '' : 'disabled'}>Apply category</button></div><div class="inventory-operation-actions" role="group" aria-label="Inventory actions"><button class="btn small" id="inventory_pool_selected" onclick="openManualInventoryPoolModal()" ${canPoolSelected ? '' : 'disabled'}>Pool</button><button class="btn secondary small" id="inventory_move_selected" onclick="moveCheckedInventoryToLiquidation()" ${canMoveSelected ? '' : 'disabled'}>Move selected to liquidation</button><button class="btn secondary small" onclick="openCombineLiquidationDateSelection()" ${hasMovableStock ? '' : 'disabled'}>Combine dates</button><button class="btn secondary small" data-inventory-selection-required onclick="prepareInventoryForRefining()" ${selectedMoveCount ? '' : 'disabled'}>Refine selected</button><button class="btn secondary small" id="inventory_split_pool" onclick="openSelectedInventoryPoolSplit()" ${canSplitSelectedPool ? '' : 'disabled'}>Split Pool</button></div></div></div>` : ''}
+    ${isAdmin() ? `<div class="inventory-action-panel"><div class="inventory-action-status"><strong>${percentagePool.length} eligible ${inventorySelectedDate === 'All' ? 'across all dates' : 'on this date'}</strong><span><span id="inventory_liq_count">${selectedMoveCount}</span> inventory item${selectedMoveCount === 1 ? '' : 's'} selected<span id="inventory_selected_pool_count">${selectedPoolCount ? ` · ${selectedPoolCount} pool${selectedPoolCount === 1 ? '' : 's'} selected` : ''}</span>${percentagePool.length ? '' : ' · change the filters'}</span>${selectedGradeCounts.size ? `<div class="inventory-selection-chips">${Array.from(selectedGradeCounts.entries()).map(([grade, count]) => `<span>${esc(grade)} · ${count}</span>`).join('')}</div>` : ''}</div><div class="inventory-action-buttons"><div class="inventory-selection-actions" role="group" aria-label="Select inventory"><button class="btn secondary small" onclick="selectAllVisibleInventory()">Select all shown</button><button class="btn secondary small" onclick="selectAllLowKaratGold()">Select low-karat Gold</button><button class="btn secondary small" id="inventory_clear_selected" onclick="clearInventorySelection()" ${selectedMoveCount || selectedPoolCount ? '' : 'disabled'}>Clear</button></div><div class="inventory-bulk-category" role="group" aria-label="Change category"><select id="inventory_bulk_status" aria-label="Category for selected inventory" onchange="inventoryBulkStatus=this.value">${['Available', 'For Refining', 'On Hold'].map(status => `<option ${inventoryBulkStatus === status ? 'selected' : ''}>${status}</option>`).join('')}</select><button class="btn secondary small" id="inventory_apply_category" onclick="categorizeCheckedInventory()" ${selectedMoveCount || selectedPoolCount ? '' : 'disabled'}>Apply category</button></div><div class="inventory-operation-actions" role="group" aria-label="Inventory actions"><button class="btn small" id="inventory_pool_selected" onclick="openManualInventoryPoolModal()" ${canPoolSelected ? '' : 'disabled'}>Pool</button><button class="btn secondary small" id="inventory_move_selected" onclick="moveCheckedInventoryToLiquidation()" ${canMoveSelected ? '' : 'disabled'}>Move selected to liquidation</button><button class="btn secondary small" onclick="openCombineLiquidationDateSelection()" ${hasMovableStock ? '' : 'disabled'}>Combine dates</button><button class="btn secondary small" data-inventory-selection-required onclick="prepareInventoryForRefining()" ${selectedMoveCount ? '' : 'disabled'}>Refine selected</button><button class="btn secondary small" id="inventory_split_pool" onclick="openSelectedInventoryPoolSplit()" ${canSplitSelectedPool ? '' : 'disabled'}>Split Pool</button><button class="btn secondary small" id="inventory_pool_undo" onclick="undoLastInventoryPool()" ${inventoryPoolSaving || !inventoryPoolUndo ? 'disabled' : ''}>${inventoryPoolUndoLabel()}</button></div></div></div>` : ''}
     ${tableOrEmpty(rows, s => `<tr>${isAdmin() ? `<td>${s.isInventoryPool ? `<input type="checkbox" data-inventory-pool-id="${s.inventoryPoolId}" aria-label="Select pooled inventory" onchange="toggleInventoryPoolSelection('${s.inventoryPoolId}',this.checked)" ${inventoryPoolRowSelection.has(s.inventoryPoolId) ? 'checked' : ''}>` : `<input type="checkbox" data-inventory-move-id="${s.id}" aria-label="Select ${esc(s.metal)} ${esc(s.karat)} from ${esc(s.customerName)}" onchange="toggleInventoryForLiquidation('${s.id}',this.checked)" ${inventoryMoveSelection.has(s.id) ? 'checked' : ''} ${categorizableInventory(s) ? '' : 'disabled'}>`}</td>` : ''}<td>${fmtDate(s.date)}</td><td>${s.isInventoryPool ? '' : esc(s.customerName)}</td><td><span class="metal-tag ${s.metal.toLowerCase()}">${s.metal}</span> ${esc(s.karat)}</td>
       <td>${esc(s.itemType)}</td><td class="num">${fmtWeight(s.currentWeight)}</td><td class="num">${fmtMoney(s.cost)}</td><td>${statusPill(s.status)}${s.isInventoryPool ? `<br><span class="form-note">${esc(s.inventoryPoolId)}</span>` : ''}</td><td>${s.isInventoryPool ? esc(s.remarks || '') : esc(s.remarks || '—')}</td>${isAdmin() ? `<td><div class="form-actions">${s.isInventoryPool ? `<button class="btn small" onclick="openPoolLiquidationModal('${s.inventoryPoolId}')">Liquidate</button><button class="btn secondary small" onclick="openInventoryPoolEdit('${s.inventoryPoolId}')">Edit</button>` : `${movableInventory(s) ? `<button class="btn secondary small" onclick="liquidateInventoryItem('${s.id}')">Liquidate</button>` : ''}${adminEditButton('Inventory', s.id)}`}</div></td>` : ''}</tr>`, [...(isAdmin() ? ['Select'] : []), 'Date', 'Customer', 'Metal / karat', 'Type', 'Current weight', 'Cost', 'Status', 'Remarks', ...(isAdmin() ? ['Actions'] : [])], `No stock matches this filter ${inventorySelectedDate === 'All' ? 'across all purchase dates' : `on ${fmtDate(selectedDay.date)}`}.`)}
   </section>
@@ -4935,7 +5002,7 @@ function openInventoryPoolEdit(id) {
     <div class="field"><label>Item type</label><select id="edit_pool_type"><option ${itemType === 'Jewelry' ? 'selected' : ''}>Jewelry</option><option ${itemType === 'Scrap' ? 'selected' : ''}>Scrap</option>${itemType === 'Mixed' ? '<option selected>Mixed</option>' : ''}</select></div>
     <div class="field span-2"><label>Remarks</label><textarea id="edit_pool_remarks">${esc(pool.notes || '')}</textarea></div>
   </div><div class="form-actions" style="justify-content:flex-start;margin-top:10px;"><button type="button" class="btn secondary small" onclick="openInventoryPoolSplitModal('${esc(pool.id)}')">Split Pool</button><span class="form-note">Separate part of the pooled balance into a new pool.</span></div><p class="form-note">Changes apply to the pooled balance while every original inventory record remains traceable.</p>
-  <section style="margin-top:20px;padding-top:16px;border-top:2px solid var(--line);">${composition.metal !== 'Mixed' && composition.karat !== 'Mixed' ? `<h3>Pool item</h3><div class="move-confirmation-summary"><div><span>Item</span><strong>${esc(composition.metal)} ${esc(gradeLabel(composition.metal, composition.karat))}</strong></div><div><span>Items</span><strong>1</strong></div><div><span>Weight</span><strong>${fmtWeight(snapshot.weight)}</strong></div><div><span>Cost</span><strong>${fmtMoney(snapshot.cost)}</strong></div></div>` : ''}<div class="form-actions" style="justify-content:flex-start;"><button class="btn secondary" type="button" onclick="returnSelectedPoolItemsToInventory(true)">Return entire pool to Inventory</button></div><p class="form-note">Return this pool as one Available inventory record. Its pool ID, weight and cost stay together.</p><details><summary>Original records · ${snapshot.items.length}</summary><h3>Pool items</h3><div class="table-wrap"><table><thead><tr><th>Item</th><th>Customer</th><th class="num-head">Remaining weight</th><th class="num-head">Remaining cost</th></tr></thead><tbody>${snapshot.items.map(item => `<tr><td><strong>${esc(item.metal)} ${esc(gradeLabel(item.metal, item.karat))}</strong><br><span class="form-note">${esc(item.itemType)}</span></td><td>${esc(item.customerName || '—')}</td><td class="num">${fmtWeight(item.currentWeight)}</td><td class="num">${fmtMoney(item.cost)}</td></tr>`).join('')}</tbody></table></div></details></section>`, 'saveInventoryPoolEdit');
+  <section style="margin-top:20px;padding-top:16px;border-top:2px solid var(--line);">${composition.metal !== 'Mixed' && composition.karat !== 'Mixed' ? `<h3>Pool item</h3><div class="move-confirmation-summary"><div><span>Item</span><strong>${esc(composition.metal)} ${esc(gradeLabel(composition.metal, composition.karat))}</strong></div><div><span>Items</span><strong>1</strong></div><div><span>Weight</span><strong>${fmtWeight(snapshot.weight)}</strong></div><div><span>Cost</span><strong>${fmtMoney(snapshot.cost)}</strong></div></div>` : ''}</section>`, 'saveInventoryPoolEdit');
 }
 function togglePoolEditCustomPurity() {
     const custom = val('edit_pool_karat') === '__custom__';

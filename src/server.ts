@@ -955,7 +955,50 @@ async function readCompactLedgerBody(request: IncomingMessage): Promise<unknown>
   return body;
 }
 
-async function saveInventoryPoolPatch(body: Record<string,any>): Promise<{ok:boolean;revision:number}> {
+const inventoryPoolUndoKey='latest_inventory_pool_undo_v1';
+const inventoryPoolUndoStores=['stock','inventoryPools','liquidationBatches','liquidations'] as const;
+type InventoryPoolUndoStore=typeof inventoryPoolUndoStores[number];
+interface InventoryPoolUndoRecord {
+  id:string;kind:'pool'|'split';createdAt:string;
+  before:Record<InventoryPoolUndoStore,LedgerRecord[]>;
+  after:Record<InventoryPoolUndoStore,LedgerRecord[]>;
+}
+function poolUndoSummary(undo:InventoryPoolUndoRecord|null){return undo?{id:undo.id,kind:undo.kind,createdAt:undo.createdAt}:null;}
+async function undoInventoryPoolChange(body:Record<string,any>):Promise<Record<string,unknown>>{
+  if(!Number.isInteger(body.revision)||body.revision<0||typeof body.operationId!=='string'||!body.operationId)throw new PurchaseSaveError('Invalid pool Undo request',400);
+  const dependencies=['stock','inventoryPools','liquidationBatches','liquidations','refiningBatches','retailSales'] as const;
+  const rows=await dbAll<LedgerStoredRow>([...dependencies.map(key=>`SELECT '${key}' AS store,id,data FROM ${tableMap[key]}`),"SELECT 'settings' AS store,key AS id,value AS data FROM settings WHERE key IN ('ledger_revision',?)"].join(' UNION ALL '),[inventoryPoolUndoKey]);
+  const current=ledgerStateFromRows(rows),stored=rows.find(row=>row.store==='settings'&&row.id===inventoryPoolUndoKey);
+  if(!stored)throw new PurchaseSaveError('No Pool or Split is available to undo',409);
+  const undo=JSON.parse(stored.data) as InventoryPoolUndoRecord;
+  if(current._revision!==body.revision||undo.id!==body.operationId)throw new PurchaseSaveError('The inventory changed. Refresh before using Undo.',409);
+  const next={...current},removedStockIds:string[]=[],removedPoolIds:string[]=[];
+  for(const key of inventoryPoolUndoStores){
+    const before=new Map(undo.before[key].map(record=>[record.id,record]));
+    const after=new Map(undo.after[key].map(record=>[record.id,record]));
+    const ids=new Set([...before.keys(),...after.keys()]),actual=new Map(current[key].map(record=>[record.id,record]));
+    for(const id of ids)if(!isDeepStrictEqual(actual.get(id),after.get(id)))throw new PurchaseSaveError('Undo is unavailable because the affected records have changed or been used.',409);
+    const removed=[...after.keys()].filter(id=>!before.has(id));
+    if(key==='stock')removedStockIds.push(...removed);
+    if(key==='inventoryPools')removedPoolIds.push(...removed);
+    next[key]=current[key].filter(record=>!ids.has(record.id)).concat([...before.values()]);
+  }
+  // A new transaction may reference a pool or split item even if its balance
+  // was later restored. Undo must not leave that newer history dangling.
+  const removedStock=new Set(removedStockIds),removedPools=new Set(removedPoolIds);
+  const referencesRemoved=(record:LedgerRecord)=>removedStock.has(String(record.itemId??''))||removedStock.has(String(record.inventorySplitFromId??''))||removedStock.has(String(record.outputItemId??''))||(Array.isArray(record.itemIds)&&record.itemIds.some(id=>removedStock.has(String(id))))||removedPools.has(String(record.poolId??''))||(Array.isArray(record.poolIds)&&record.poolIds.some(id=>removedPools.has(String(id))))||(Array.isArray(record.lines)&&record.lines.some(raw=>{const line=raw as LedgerRecord;return removedStock.has(String(line.itemId??''))||removedPools.has(String(line.sourcePoolId??''));}));
+  if([...next.stock,...next.liquidationBatches,...next.liquidations,...next.refiningBatches,...next.retailSales].some(referencesRemoved))throw new PurchaseSaveError('Undo is unavailable because the pool or split is referenced by another record.',409);
+  try{validateLedgerIntegrity(next);}catch{throw new PurchaseSaveError('Undo is unavailable because the inventory has been used by another transaction.',409);}
+  const statements:SqlStatement[]=[{sql:"INSERT INTO settings (key,value) SELECT 'inventory_pool_undo_guard',NULL WHERE CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER) != ?",args:[body.revision]}];
+  for(const key of inventoryPoolUndoStores)if(undo.before[key].length)statements.push({sql:`INSERT INTO ${tableMap[key]} (id,data) SELECT json_extract(value,'$.id'),value FROM json_each(?) WHERE 1 ON CONFLICT(id) DO UPDATE SET data=excluded.data`,args:[JSON.stringify(undo.before[key])]});
+  if(removedStockIds.length)statements.push({sql:'DELETE FROM inventory WHERE id IN (SELECT value FROM json_each(?))',args:[JSON.stringify(removedStockIds)]});
+  if(removedPoolIds.length)statements.push({sql:'DELETE FROM inventory_pools WHERE id IN (SELECT value FROM json_each(?))',args:[JSON.stringify(removedPoolIds)]});
+  statements.push({sql:'DELETE FROM settings WHERE key=?',args:[inventoryPoolUndoKey]},{sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(body.revision+1)]});
+  try{await dbBatch(statements);}catch(error){if(/constraint|inventory_pool_undo_guard/i.test(String(error)))throw new PurchaseSaveError('The inventory changed. Refresh before using Undo.',409);throw error;}
+  return {ok:true,revision:body.revision+1,changes:undo.before,removedStockIds,removedPoolIds,undo:null};
+}
+
+async function saveInventoryPoolPatch(body: Record<string,any>): Promise<Record<string,unknown>> {
   const stores=['stock','inventoryPools','liquidationBatches','liquidations'] as const;
   const invalid=(message:string):never=>{throw new PurchaseSaveError(message,400);};
   const changes=body.changes,removed=body.removedPoolIds;
@@ -1009,13 +1052,21 @@ async function saveInventoryPoolPatch(body: Record<string,any>): Promise<{ok:boo
   }
   try{validateLedgerIntegrity(next);}catch(error){invalid(error instanceof Error?error.message:'Invalid pool change');}
   const validateAt=performance.now();
+  const undo:InventoryPoolUndoRecord={id:`poolop_${randomBytes(12).toString('hex')}`,kind:(changes.stock as LedgerRecord[]).some(item=>!stockById.has(item.id))?'split':'pool',createdAt:new Date().toISOString(),before:{stock:[],inventoryPools:[],liquidationBatches:[],liquidations:[]},after:{stock:[],inventoryPools:[],liquidationBatches:[],liquidations:[]}};
+  for(const key of stores){
+    const ids=new Set<string>((changes[key] as LedgerRecord[]).map(record=>record.id));
+    if(key==='inventoryPools')removed.forEach((id:string)=>ids.add(id));
+    undo.before[key]=current[key].filter(record=>ids.has(record.id));
+    undo.after[key]=next[key].filter(record=>ids.has(record.id));
+  }
   const statements:SqlStatement[]=[{sql:"INSERT INTO settings (key,value) SELECT 'inventory_pool_revision_guard',NULL WHERE CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER) != ?",args:[body.revision]}];
   for(const key of stores)if(changes[key].length)statements.push({sql:`INSERT INTO ${tableMap[key]} (id,data) SELECT json_extract(value,'$.id'),value FROM json_each(?) WHERE 1 ON CONFLICT(id) DO UPDATE SET data=excluded.data`,args:[JSON.stringify(changes[key])]});
+  statements.push({sql:'INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',args:[inventoryPoolUndoKey,JSON.stringify(undo)]});
   if(removed.length)statements.push({sql:'DELETE FROM inventory_pools WHERE id IN (SELECT value FROM json_each(?))',args:[JSON.stringify(removed)]});
   statements.push({sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(body.revision+1)]});
   try{await dbBatch(statements);}catch(error){if(/constraint|inventory_pool_revision_guard/i.test(String(error)))throw new PurchaseSaveError('The ledger changed. Refresh before pooling or splitting again.',409);throw error;}
   console.info('inventory_pool_timing',JSON.stringify({readMs:Math.round(readAt-started),validateMs:Math.round(validateAt-readAt),writeMs:Math.round(performance.now()-validateAt),stockRows:changes.stock.length,poolRows:changes.inventoryPools.length,statements:statements.length}));
-  return {ok:true,revision:body.revision+1};
+  return {ok:true,revision:body.revision+1,undo:poolUndoSummary(undo)};
 }
 
 async function transferToLiquidation(body: Record<string, any>): Promise<{ok: boolean; revision: number}> {
@@ -1563,12 +1614,17 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       console.info('client_timing',JSON.stringify(Object.fromEntries(fields.map(key => [key,timing[key]]))));
       return sendJson(response,202,{ok:true});
     }
+    if(request.method==='GET'&&url.pathname==='/api/inventory-pool'){
+      if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
+      const row=await dbGet<{value:string}>("SELECT json_object('id',json_extract(value,'$.id'),'kind',json_extract(value,'$.kind'),'createdAt',json_extract(value,'$.createdAt')) AS value FROM settings WHERE key=?",[inventoryPoolUndoKey]);
+      return sendJson(response,200,{undo:row?poolUndoSummary(JSON.parse(row.value) as InventoryPoolUndoRecord):null});
+    }
     if(request.method==='POST'&&url.pathname==='/api/inventory-pool'){
       if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
       let body:unknown;
       try{body=await readCompactLedgerBody(request);}catch{return sendJson(response,400,{error:'Invalid pool change'});}
       if(!body||typeof body!=='object'||Array.isArray(body))return sendJson(response,400,{error:'Invalid pool change'});
-      try{return sendJson(response,200,await saveInventoryPoolPatch(body as Record<string,any>));}
+      try{return sendJson(response,200,(body as Record<string,any>).action==='undo'?await undoInventoryPoolChange(body as Record<string,any>):await saveInventoryPoolPatch(body as Record<string,any>));}
       catch(error){if(error instanceof PurchaseSaveError)return sendJson(response,error.status,{error:error.message});throw error;}
     }
     if (request.method === 'POST' && url.pathname === '/api/liquidation-transfer') {
