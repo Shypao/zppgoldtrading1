@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 async function harness({android=true,method='browser',saved='browser'}={}){
   const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
-  const code=source.slice(source.indexOf('function receiptWeightNumber('),source.indexOf('/* ============================= INVENTORY'));
+  const code=source.slice(source.indexOf('function isPurchaseRecord('),source.indexOf('function todayStr(')) + source.slice(source.indexOf('function receiptWeightNumber('),source.indexOf('/* ============================= INVENTORY'));
   const values={receipt_paper_size:'58',receipt_print_method:method};
   const storage=new Map([['thermalReceiptPrintMethod',saved]]),calls=[],appended=[];
   const items=[{id:'stk-test',batchId:'buy-test',date:'2026-11-07',metal:'Gold',karat:'22K',itemType:'Scrap',customerName:'Jose\x1bp\x00\nTest',staff:'Admin',netWeight:43.7,rate:7218,payout:315426.6,paymentMethod:'Cash'},

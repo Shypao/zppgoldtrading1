@@ -234,7 +234,7 @@ function isAdmin(){ return currentUser?.role==='admin'; }
 function staffRateEditingUnlocked(){ return db.pricing?.staffRateEditingUnlocked===true; }
 function canEditDailyRates(){ return isAdmin()||staffRateEditingUnlocked(); }
 function canOverrideBuyingRate(){ return isAdmin()||staffRateEditingUnlocked(); }
-function allowedTabs(){ return TABS.filter(tab=>isAdmin()||(!tab.permission&&tab.staff)||currentUser?.permissions?.includes(tab.permission)); }
+function allowedTabs(){ return TABS.filter(tab=>isAdmin()||(!tab.permission&&tab.staff&&currentUser?.role==='staff')||currentUser?.permissions?.includes(tab.permission)); }
 function showLogin(){
   invalidateBuyingDraftRequests();
   currentUser=null;inventoryPoolUndo=null;
@@ -577,6 +577,7 @@ const TABS = [
   {id:'dashboard', label:'Dashboard & reports', permission:'overview.view'},
   {id:'rates', label:'Daily rate setup', permission:'gold.rates'},
   {id:'buying', label:'Buying transactions', permission:'gold.buy'},
+  {id:'purchases', label:'Purchase history', staff:true},
   {id:'inventory', label:'Inventory', permission:'gold.stock'},
   {id:'liquidation', label:'Liquidation', permission:'gold.liquidate'},
   {id:'refining', label:'Refining tracking', permission:'gold.refine'},
@@ -608,6 +609,7 @@ function render(){
     dashboard:['Admin overview, records & exports','Dashboard & reports'],
     rates:['Pricing control','Daily rate setup'],
     buying:['Record a purchase','Buying transactions'],
+    purchases:['Receipts and transaction history','Purchase history'],
     inventory:['Current stock','Inventory'],
     liquidation:['Off-hand stock assigned to buyers','Liquidation'],
     refining:['Refining batches','Refining tracking'],
@@ -618,7 +620,7 @@ function render(){
   document.getElementById('pageEyebrow').textContent = titles[currentTab][0];
   document.getElementById('pageTitle').textContent = titles[currentTab][1];
   const el = document.getElementById('content');
-  const fns = {dashboard:renderDashboard, rates:renderRates, buying:renderBuying, inventory:renderInventory,
+  const fns = {dashboard:renderDashboard, rates:renderRates, buying:renderBuying, purchases:renderPurchaseHistory, inventory:renderInventory,
     liquidation:renderLiquidation, refining:renderRefining, retail:renderRetail, customers:renderCustomers,
     users:renderUsers};
   el.innerHTML = fns[currentTab]();
@@ -1576,10 +1578,21 @@ function openCashflowPurchaseCancellation(transactionId){
   if(!adminEditGuard()||cashflowPurchaseCancellationBusy)return;
   const snapshot=cashflowDetailSnapshot(),transaction=(snapshot.transactions||[]).find(item=>item.id===transactionId);
   if(!transaction||transaction.reverted){toast('This transaction is no longer available to revert');return;}
+  openPurchaseCancellation(transaction,snapshot.date||cashflowHistoryDate||cashflowDate,'cashflow');
+}
+function openPurchaseHistoryReversal(transactionId){
+  if(!adminEditGuard()||cashflowPurchaseCancellationBusy)return;
+  const records=db.stock.filter(item=>isPurchaseRecord(item)&&String(item.batchId||item.id)===transactionId);
+  if(!records.length){toast('This purchase is no longer available to reverse');return;}
+  const first=records[0],recordedAt=Date.parse(String(first.recordedAt??'')),date=Number.isFinite(recordedAt)?cashflowDateStr(new Date(recordedAt)):first.date;
+  openPurchaseCancellation({id:transactionId,customerName:first.customerName||'Walk-in',purchaseDate:first.date,itemCount:records.length,payout:records.reduce((sum,item)=>sum+Number(item.payout||0),0),items:records.map(item=>`${item.metal} ${gradeLabel(item.metal,item.karat)}`)},date,'purchase-history');
+}
+function openPurchaseCancellation(transaction,date,source){
+  if(!adminEditGuard()||cashflowPurchaseCancellationBusy)return;
   closeCashflowPurchaseCancellation();
-  pendingCashflowPurchaseCancellation={transactionId,date:snapshot.date||cashflowHistoryDate||cashflowDate,revision:db._revision};
+  pendingCashflowPurchaseCancellation={transactionId:transaction.id,date,revision:db._revision,source,compact:source==='purchase-history'};
   const modal=document.createElement('div');modal.id='cashflow_purchase_cancel_modal';modal.className='modal-backdrop';
-  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Revert purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Items already linked to pools, liquidation, refining, or splits must be returned first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><div class="form-actions"><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
+  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate||pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Items already linked to pools, liquidation, refining, or splits must be returned first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><div class="form-actions"><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closeCashflowPurchaseCancellation();});
   document.body.appendChild(modal);modal.querySelector('textarea')?.focus();
 }
@@ -1593,8 +1606,15 @@ async function submitCashflowPurchaseCancellation(){
     const response=await fetch('/api/cashflow/cancel-purchase',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...pending,reason})});
     const result=await response.json().catch(()=>null);
     if(!response.ok)throw new Error(result?.error||'Purchase was not reverted');
-    db=result.state;ensureShape();
-    cashflowPurchaseCancellationBusy=false;closeCashflowPurchaseCancellation();render();
+    if(result.state)db=result.state;
+    else{
+      if(!Number.isInteger(result.revision)||!Array.isArray(result.removedItemIds))throw new Error('Could not confirm reversal. Refresh before retrying.');
+      const removed=new Set(result.removedItemIds);db.stock=db.stock.filter(item=>!removed.has(item.id));db._revision=result.revision;
+    }
+    ensureShape();cashflowPurchaseCancellationBusy=false;closeCashflowPurchaseCancellation();
+    if(pending.source==='purchase-history')closePurchaseSellerItems();
+    render();
+    if(pending.source==='purchase-history'){void syncCashflow();toast(`Purchase reversed; ${fmtMoney(result.cashReturned)} cash returned`);return;}
     await syncCashflow();await changeCashflowHistoryDate(pending.date);
     toast(`Purchase reverted; ${fmtMoney(result.cashReturned)} cash returned`);
   }catch(error){toast(error.message||'Purchase was not reverted');}
@@ -2304,7 +2324,7 @@ function printThermalTestReceipt(){
 
 function purchaseReceiptRecords(batchId,itemIds=null){
   const ids=Array.isArray(itemIds)?new Set(itemIds):null;
-  return db.stock.filter(item=>ids?ids.has(item.id):(item.batchId||item.id)===batchId);
+  return db.stock.filter(item=>isPurchaseRecord(item)&&(ids?ids.has(item.id):(item.batchId||item.id)===batchId));
 }
 function openPurchaseItemReceipt(itemId){
   const item=db.stock.find(record=>record.id===itemId);
@@ -5261,19 +5281,28 @@ function purchaseSellerRow(group){
   return `<tr data-dashboard-search="${dashboardSearchValue(group.date,fmtDate(group.date),group.seller,...group.items.flatMap(item=>[item.metal,item.karat,item.itemType,item.status,item.staff,item.batchId]))}"><td data-label="Date">${fmtDate(group.date)}</td><td data-label="Seller"><strong>${esc(group.seller)}</strong></td><td data-label="Items"><div class="purchase-seller-metals">${purchaseSellerMetals(group).map(metal=>{
     const items=group.items.filter(item=>item.metal===metal);
     return `<button type="button" class="purchase-seller-metal" data-purchase-seller-key="${esc(group.key)}" data-purchase-metal="${esc(metal)}" onclick="openPurchaseSellerMetal(this)" aria-label="View ${esc(metal)} items from ${esc(group.seller)} on ${esc(fmtDate(group.date))}"><strong>${esc(metal)}</strong><span class="purchase-metal-count">${items.length}</span></button>`;
-  }).join('')}</div></td><td data-label="Net weight" class="num">${fmtWeight(group.weight)}</td><td data-label="Payout" class="num">${fmtMoney(group.payout)}</td><td data-label="Status">${statuses.length===1?statusPill(statuses[0]):'<span class="hint">Multiple statuses</span>'}</td><td data-label="Details"><div class="purchase-details"><span class="hint">${group.items.length} item${group.items.length===1?'':'s'} · ${receipts.size} receipt${receipts.size===1?'':'s'}</span><div class="form-actions"><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'receipt')">Receipt</button>${isAdmin()?`<button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'edit')">Edit</button>`:''}</div></div></td></tr>`;
+  }).join('')}</div></td><td data-label="Net weight" class="num">${fmtWeight(group.weight)}</td><td data-label="Payout" class="num">${fmtMoney(group.payout)}</td><td data-label="Status">${statuses.length===1?statusPill(statuses[0]):'<span class="hint">Multiple statuses</span>'}</td><td data-label="Details"><div class="purchase-details"><span class="hint">${group.items.length} item${group.items.length===1?'':'s'} · ${receipts.size} receipt${receipts.size===1?'':'s'}</span><div class="form-actions"><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'receipt')">Receipt</button>${isAdmin()?`<button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'edit')">Edit</button><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'reverse')">Reverse purchase</button>`:''}</div></div></td></tr>`;
 }
 function openPurchaseSellerAction(button,action){
-  if(action!=='receipt'&&action!=='edit')return;
-  if(action==='edit'&&!adminEditGuard())return;
-  const items=db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)&&purchaseSellerKey(item)===button.dataset.purchaseSellerKey);
+  if(!['receipt','edit','reverse'].includes(action))return;
+  if(action!=='receipt'&&!adminEditGuard())return;
+  const items=db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)&&purchaseSellerKey(item)===button.dataset.purchaseSellerKey).sort(purchaseNewestFirst);
   if(!items.length){toast('These purchases are no longer available in this date range');return;}
-  if(action==='edit'&&items.length===1){openInventoryEdit(items[0].id);return;}
-  if(action==='receipt'){openPurchaseReceipt(items[0].batchId||items[0].id,items.map(item=>item.id));return;}
+  const grouped=new Map();
+  items.forEach(item=>{const id=action==='edit'?item.id:item.batchId||item.id;if(!grouped.has(id))grouped.set(id,[]);grouped.get(id).push(item);});
+  const rows=Array.from(grouped,([id,records])=>({id,records:action==='edit'?records:db.stock.filter(item=>isPurchaseRecord(item)&&(item.batchId||item.id)===id)}));
+  if(rows.length===1){
+    if(action==='receipt')openPurchaseReceipt(rows[0].id);
+    else if(action==='reverse')openPurchaseHistoryReversal(rows[0].id);
+    else openInventoryEdit(rows[0].id);
+    return;
+  }
   closePurchaseSellerItems();purchaseSellerReturnFocus=button;
+  const title=action==='receipt'?'Choose receipt to print':action==='reverse'?'Choose transaction to reverse':'Choose item to edit';
+  const handler=action==='receipt'?'openPurchaseReceipt(this.dataset.purchaseActionId)':action==='reverse'?'openPurchaseHistoryReversal(this.dataset.purchaseActionId)':'openInventoryEdit(this.dataset.purchaseActionId)';
+  const label=action==='receipt'?'Receipt':action==='reverse'?'Reverse purchase':'Edit';
   const modal=document.createElement('div');modal.id='purchase_seller_items_modal';modal.className='modal-backdrop';
-  const rows=items.map(item=>({id:item.id,records:[item]}));
-  modal.innerHTML=`<div class="inventory-move-modal purchase-seller-items-modal" role="dialog" aria-modal="true" aria-labelledby="purchase_seller_items_title"><div class="summary-modal-head"><div><p class="eyebrow">${esc(items[0].customerName||'Walk-in')} · ${esc(fmtDate(items[0].date))}</p><h2 id="purchase_seller_items_title">${action==='receipt'?'Choose receipt to print':'Choose item to edit'}</h2></div><button class="modal-close" type="button" onclick="closePurchaseSellerItems()" aria-label="Close">×</button></div>${tableOrEmpty(rows,row=>`<tr><td>${action==='receipt'?esc(row.id):`${esc(row.records[0].metal)} ${esc(gradeLabel(row.records[0].metal,row.records[0].karat))} · ${esc(row.records[0].itemType)}`}</td><td>${row.records.length}</td><td class="num">${fmtWeight(row.records.reduce((sum,item)=>sum+Number(item.netWeight||0),0))}</td><td class="num">${fmtMoney(row.records.reduce((sum,item)=>sum+Number(item.payout||0),0))}</td><td><button type="button" class="btn secondary small" data-purchase-action-id="${esc(row.id)}" data-purchase-item-ids="${esc(JSON.stringify(row.records.map(item=>item.id)))}" onclick="${action==='receipt'?'openPurchaseReceipt(this.dataset.purchaseActionId,JSON.parse(this.dataset.purchaseItemIds))':'openInventoryEdit(this.dataset.purchaseActionId)'}">${action==='receipt'?'Print receipt':'Edit'}</button></td></tr>`,[action==='receipt'?'Receipt':'Item','Items','Net weight','Payout','Action'])}</div>`;
+  modal.innerHTML=`<div class="inventory-move-modal purchase-seller-items-modal" role="dialog" aria-modal="true" aria-labelledby="purchase_seller_items_title"><div class="summary-modal-head"><div><p class="eyebrow">${esc(items[0].customerName||'Walk-in')} · ${esc(fmtDate(items[0].date))}</p><h2 id="purchase_seller_items_title">${title}</h2></div><button class="modal-close" type="button" onclick="closePurchaseSellerItems()" aria-label="Close">×</button></div>${tableOrEmpty(rows,row=>`<tr><td>${action==='edit'?`${esc(row.records[0].metal)} ${esc(gradeLabel(row.records[0].metal,row.records[0].karat))} · ${esc(row.records[0].itemType)}`:esc(row.id)}</td><td>${row.records.length}</td><td class="num">${fmtWeight(row.records.reduce((sum,item)=>sum+Number(item.netWeight||0),0))}</td><td class="num">${fmtMoney(row.records.reduce((sum,item)=>sum+Number(item.payout||0),0))}</td><td><button type="button" class="btn secondary small" data-purchase-action-id="${esc(row.id)}" onclick="${handler}">${label}</button></td></tr>`,[action==='edit'?'Item':'Receipt','Items','Net weight','Payout','Action'])}</div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closePurchaseSellerItems();});
   modal.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();closePurchaseSellerItems();}});
   document.body.appendChild(modal);modal.querySelector('.modal-close')?.focus();
@@ -5296,18 +5325,15 @@ function openPurchaseSellerMetal(button){
   document.body.appendChild(modal);modal.querySelector('.modal-close')?.focus();
 }
 
-function renderReports(){
+function renderPurchaseHistory(){
   const allPurchases=db.stock.filter(isPurchaseRecord);
-  const allReadyStock=db.stock.filter(s=>!s.inventoryPoolId&&!s.refiningBatchId&&(s.status==='Available'||s.status==='For Refining')&&s.currentWeight>0);
-  const readyStock=allReadyStock.filter(readinessDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
-  const renderPurchaseReport=()=>{
     const purchases=allPurchases.filter(purchaseHistoryDateMatch).slice().sort(purchaseNewestFirst);
     const sellerGroups=purchaseSellerGroups(purchases);
     const purchaseWeight=purchases.reduce((sum,item)=>sum+Number(item.netWeight||0),0);
     const purchasePayout=purchases.reduce((sum,item)=>sum+Number(item.payout||0),0);
     return `<div id="dashboard_report_content" class="dashboard-report-content">
   <section class="block recent-purchases purchase-history">
-    <div class="batch-head"><div><h2 class="block-title">Purchase</h2><p class="form-note">Items are grouped by seller and purchase date. Choose a metal to view its items.</p></div><div class="form-actions"><button class="btn secondary small" onclick="openCustomerHistoryModal()">View customer history</button><button class="btn small" onclick="exportPurchases()">Download purchase CSV</button></div></div>
+    <div class="batch-head"><div><h2 class="block-title">Purchase</h2><p class="form-note">Items are grouped by seller and purchase date. Choose a metal to view its items.</p></div><div class="form-actions">${isAdmin()?`<button class="btn secondary small" onclick="openCustomerHistoryModal()">View customer history</button><button class="btn small" onclick="exportPurchases()">Download purchase CSV</button>`:''}</div></div>
     <div class="purchase-history-filter-card">
       <div class="purchase-history-filter-top"><div><strong>Purchase date</strong><span>Choose a date range or use a quick option.</span></div><div class="purchase-history-presets"><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('today')">Today</button><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('month')">This month</button><button class="btn secondary small" onclick="setPurchaseHistoryDatePreset('all')" ${purchaseHistoryFrom||purchaseHistoryTo?'':'disabled'}>Clear dates</button></div></div>
       <div class="purchase-history-date-row"><div class="field"><label for="purchase_history_from">From</label><input id="purchase_history_from" type="date" value="${esc(purchaseHistoryFrom)}"></div><div class="field"><label for="purchase_history_to">To</label><input id="purchase_history_to" type="date" value="${esc(purchaseHistoryTo)}"></div><button class="btn" onclick="applyPurchaseHistoryDates()">Apply dates</button></div>
@@ -5322,7 +5348,12 @@ function renderReports(){
     ${tableOrEmpty(sellerGroups,purchaseSellerRow,
       ['Date','Seller','Items','Net weight','Payout','Status','Details'], 'No purchases recorded yet.')}
   </section></div>`;
-  };
+  }
+
+function renderReports(){
+  const allPurchases=db.stock.filter(isPurchaseRecord);
+  const allReadyStock=db.stock.filter(s=>!s.inventoryPoolId&&!s.refiningBatchId&&(s.status==='Available'||s.status==='For Refining')&&s.currentWeight>0);
+  const readyStock=allReadyStock.filter(readinessDateMatch).slice().sort((a,b)=>b.date.localeCompare(a.date));
   const renderReadinessReport=()=>`<div id="dashboard_report_content" class="dashboard-report-content"><section class="block">
     <div class="batch-head"><div><h2 class="block-title">Liquidation readiness</h2><p class="form-note">On-hand inventory that can be assigned to a liquidation batch or sent for refining.</p></div><button class="btn small" onclick="goTab('inventory')">Open inventory</button></div>
     <div class="purchase-history-filter-card">
@@ -5337,7 +5368,7 @@ function renderReports(){
       ['Date','Metal / karat','Type','Weight available','Status'],
       'Nothing is currently eligible for liquidation.')}
   </section></div>`;
-  const selectedReport=dashboardReportPanel==='purchases'?renderPurchaseReport()
+  const selectedReport=dashboardReportPanel==='purchases'?renderPurchaseHistory()
     :dashboardReportPanel==='liquidations'?`<div id="dashboard_report_content" class="dashboard-report-content">${renderLiquidationHistory()}</div>`
     :dashboardReportPanel==='readiness'?renderReadinessReport():'';
   return `<section class="block dashboard-report-menu">

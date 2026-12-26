@@ -419,6 +419,10 @@ async function saveStaffAdditions(candidate: LedgerState, user: AuthUser): Promi
   // Staff names are audit data, not user-editable purchase fields. Always
   // stamp newly created inventory with the authenticated account name.
   const newStock = candidate.stock.filter(record => !currentStock.has(record.id));
+  if(newStock.length){
+    const cancelled=await dbGet<{found:number}>("SELECT 1 AS found FROM settings AS cancellation JOIN json_each(cancellation.value,'$.items') AS item WHERE cancellation.key GLOB 'purchase_cancel:*' AND json_extract(item.value,'$.id') IN (SELECT value FROM json_each(?)) LIMIT 1",[JSON.stringify(newStock.map(item=>item.id))]);
+    if(cancelled)throw new Error('A reversed purchase cannot be restored from stale data. Refresh and start a new receipt.');
+  }
   newStock.forEach(record => { record.staff = user.displayName; });
   const staffRateOverridesUnlocked = currentPricing.staffRateEditingUnlocked === true;
   const knownCustomerIds = new Set([...current.customers, ...newCustomers].map(record => record.id));
@@ -587,6 +591,7 @@ export function purchaseCancellationStatements(state:LedgerState, prepared:Retur
     {sql:"INSERT INTO settings (key,value) SELECT 'cashflow_write_guard', NULL WHERE COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='ledger_revision'),0) != ? OR COALESCE((SELECT value FROM settings WHERE key='cashflow'),'') != ?",args:[expected,cashflowValue]},
     {sql:'INSERT INTO settings (key,value) VALUES (?,?)',args:[prepared.cancellation.id,JSON.stringify(prepared.cancellation)]},
     ...prepared.cancellation.items.map(item=>({sql:'DELETE FROM inventory WHERE id = ?',args:[item.id]})),
+    {sql:"UPDATE settings SET value=json_set(value,'$.cancelled',1) WHERE key=?",args:[`purchase_receipt:${prepared.cancellation.transactionId}`]},
     {sql:"INSERT INTO settings (key,value) VALUES ('cashflow',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",args:[JSON.stringify({days:prepared.settings.days})]},
     {sql:"UPDATE settings SET value = ? WHERE key='ledger_revision'",args:[String(prepared.state._revision)]}
   ];
@@ -1228,6 +1233,7 @@ async function createPurchase(body: Record<string, any>, user: AuthUser): Promis
   const rows = await dbAll<{key:string;value:string}>("SELECT key,value FROM settings WHERE key IN ('pricing','ledger_revision',?)", [markerKey]);
   const readReplay = (value: string) => {
     const stored = JSON.parse(value);
+    if(stored.cancelled)throw new PurchaseSaveError('This purchase was reversed. Start a new receipt instead of retrying it.',409);
     if (stored.fingerprint !== fingerprint) throw new PurchaseSaveError('This purchase has already been recorded. Check transaction history before trying again.', 409);
     return stored.result;
   };
@@ -1461,6 +1467,7 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       try{validateLedgerIntegrity(prepared.state);}catch(error){return sendJson(response,400,{error:error instanceof Error?error.message:'Linked inventory prevents cancellation'});}
       try{await dbBatch(purchaseCancellationStatements(state,prepared,settings._storedValue??''));}
       catch{return sendJson(response,409,{error:'The ledger or cashflow changed, or this purchase was already reverted. Refresh before trying again.'});}
+      if(body.compact===true)return sendJson(response,200,{ok:true,revision:prepared.state._revision,removedItemIds:prepared.cancellation.items.map(item=>item.id),cashReturned:prepared.cancellation.cashReturned});
       return sendJson(response,200,{ok:true,state:await publicStateFor(user!),cashReturned:prepared.cancellation.cashReturned});
     }
     if (request.method === 'PUT' && url.pathname === '/api/cashflow') {

@@ -8,7 +8,7 @@ const appPath = new URL('../public/app.js', import.meta.url);
 
 async function androidReceiptHarness({ paperWidth = 58, blocked = false, userAgent = 'Android POCO Pad Chrome' } = {}) {
   const source = await readFile(appPath, 'utf8');
-  const receiptCode = source.slice(source.indexOf('function receiptWeightNumber('), source.indexOf('/* ============================= INVENTORY'));
+  const receiptCode = source.slice(source.indexOf('function isPurchaseRecord('),source.indexOf('function todayStr(')) + source.slice(source.indexOf('function receiptWeightNumber('), source.indexOf('/* ============================= INVENTORY'));
   const calls = [];
   const storage = new Map();
   let html = '';

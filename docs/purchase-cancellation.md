@@ -1,8 +1,16 @@
-# Revert purchase from Buying cashflow
+# Purchase reversal and receipt access
 
 Administrators can open Cash movement and choose **Revert purchase** for a buying transaction. A reason and explicit confirmation are required. This cancels the entire transaction on its original cashflow date, removes its inventory items, and credits only its Cash portion to the current Manila business day (4 AM rollover). Non-cash payments do not increase cash on hand.
 
 Items linked to pools, splits, liquidation, refining, or retail sales cannot be cancelled until their downstream operations are reversed. The server validates this against the current ledger, rather than trusting the visible client state.
+
+## Purchase history
+
+Every signed-in staff account has a **Purchase history** menu for viewing and printing original receipts, including Browser print and RawBT. Staff do not receive edit or reversal controls. Administrators also have **Reverse purchase**, which opens the same reason-and-confirmation workflow as Buying cashflow. If a seller/date row contains several receipts, receipt printing and reversal first select one original transaction; metal buttons remain breakdowns only.
+
+Purchase history reversal sends a transaction ID and returns only removed inventory IDs, the cash returned, and the new ledger revision. It does not upload or download the whole ledger. Its cashflow date comes from the original timestamp using the 4 AM Manila rollover, even for backdated purchase labels.
+
+A reversed receipt's idempotency marker is marked cancelled in the same transaction. Retrying its old Confirm request is rejected, and stale staff full-state saves cannot reinsert archived item IDs. Make a new receipt when recording a corrected purchase.
 
 ## Audit and balances
 

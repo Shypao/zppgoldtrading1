@@ -349,8 +349,9 @@ test('seller rows retain Print receipt and Edit with correct single and multiple
   assert.equal(api.sellerAction(key,'edit').opened,'edit:a');
   api.setState(testState([a,b,c],'purchases'));
   const receipts=api.sellerAction(key,'receipt');
-  assert.equal(receipts.opened,'receipt:buy-a');assert.equal(receipts.html,'');
-  assert.deepEqual(Array.from(receipts.receiptItemIds),['a','b','c']);
+  assert.equal(receipts.opened,'');assert.match(receipts.html,/Choose receipt to print/);
+  assert.match(receipts.html,/data-purchase-action-id="buy-a"/);assert.match(receipts.html,/data-purchase-action-id="buy-c"/);
+  assert.deepEqual(Array.from(receipts.receiptItemIds),[]);
   const edits=api.sellerAction(key,'edit');assert.match(edits.html,/Choose item to edit/);
   for(const id of ['a','b','c'])assert.ok(edits.html.includes('data-purchase-action-id="'+id+'"'));
 });

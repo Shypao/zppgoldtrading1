@@ -45,6 +45,40 @@ test('authenticated cancellation API updates inventory, cashflow and audit once 
   assert.equal(cash.json.transactions.length,1);assert.equal(cash.json.transactions[0].reverted,true);
   assert.equal(cash.json.adjustments.filter(item=>item.operation==='revert').length,1);
   const add=await request('/api/cashflow',{method:'PUT',cookie:admin.cookie,body:{date,operation:'add',amount:100,note:'After reversal'}});assert.equal(add.status,200);assert.equal(add.json.cashOnHand,10100);
+  // The Purchase history path returns a small patch and targets one receipt,
+  // even when another purchase has the same seller and calendar date.
+  const historyState=(await request('/api/state',{cookie:admin.cookie})).json;
+  const historyAt=new Date().toISOString();
+  const historyDay=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(Date.parse(historyAt)-4*3600000));
+  const historyItem={date:'2026-01-01',recordedAt:historyAt,customerName:'Same seller',metal:'Silver',karat:'925',itemType:'Scrap',status:'Available',netWeight:1,currentWeight:1,rate:200,paymentMethod:'Cash'};
+  historyState.stock=[{...historyItem,id:'reverse-a',batchId:'receipt-a',payout:200,cost:200},{...historyItem,id:'keep-b',batchId:'receipt-b',payout:300,cost:300}];
+  assert.equal((await request('/api/state',{method:'PUT',cookie:admin.cookie,body:historyState})).status,200);
+  const historyLedger=(await request('/api/state',{cookie:admin.cookie})).json;
+  const staffHistory=await request('/api/state',{cookie:staff.cookie});assert.equal(staffHistory.status,200);
+  assert.deepEqual(staffHistory.json.stock.map(item=>item.batchId),['receipt-a','receipt-b']);
+  const historyCash=(await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json;
+  const reverseBody={source:'purchase-history',compact:true,transactionId:'receipt-a',date:historyDay,revision:historyLedger._revision,reason:'Seller backed out'};
+  const reversed=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:reverseBody});
+  assert.equal(reversed.status,200,JSON.stringify(reversed.json));assert.equal(reversed.json.state,undefined);
+  assert.deepEqual(reversed.json.removedItemIds,['reverse-a']);assert.equal(reversed.json.cashReturned,200);assert.equal(reversed.json.revision,historyLedger._revision+1);
+  const remaining=(await request('/api/state',{cookie:admin.cookie})).json;
+  assert.deepEqual(remaining.stock.map(item=>item.id),['keep-b']);
+  const afterHistoryCash=(await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json;
+  assert.equal(afterHistoryCash.cashOnHand,historyCash.cashOnHand+200);
+  assert.equal((await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:reverseBody})).status,409);
+  assert.equal((await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json.cashOnHand,afterHistoryCash.cashOnHand);
+  // Retrying an old Confirm request cannot replay a receipt that was reversed.
+  const retryPurchase={batchId:'retry-reversed',revision:remaining._revision,items:[{...historyItem,id:'retry-item',batchId:'retry-reversed',customerId:'',customerName:'',systemRate:200,payout:200,cost:200}]};
+  const created=await request('/api/purchases',{method:'POST',cookie:admin.cookie,body:retryPurchase});assert.equal(created.status,200,JSON.stringify(created.json));
+  const reversedRetry=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:{compact:true,transactionId:'retry-reversed',date:historyDay,revision:created.json.revision,reason:'Incorrect receipt'}});assert.equal(reversedRetry.status,200);
+  const replay=await request('/api/purchases',{method:'POST',cookie:admin.cookie,body:retryPurchase});assert.equal(replay.status,409);assert.match(replay.json.error,/reversed/);
+  assert.deepEqual((await request('/api/state',{cookie:admin.cookie})).json.stock.map(item=>item.id),['keep-b']);
+  const staleStaff=(await request('/api/state',{cookie:staff.cookie})).json;staleStaff.stock.push(created.json.items[0]);
+  const reinsert=await request('/api/state',{method:'PUT',cookie:staff.cookie,body:staleStaff});assert.equal(reinsert.status,403);assert.match(reinsert.json.error,/reversed purchase/);
+  assert.deepEqual((await request('/api/state',{cookie:admin.cookie})).json.stock.map(item=>item.id),['keep-b']);
+
+
+
  }finally{
   if(child){child.kill('SIGTERM');await new Promise(resolve=>{if(child.exitCode!==null||child.signalCode!==null)resolve();else child.once('exit',resolve);});}
   await rm(dir,{recursive:true,force:true});
