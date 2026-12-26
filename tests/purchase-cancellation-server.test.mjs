@@ -61,10 +61,10 @@ test('non-cash cancellation changes no cash; reset counters include only a later
  assert.deepEqual(r.cashMovement,{cashIn:500,manualCashOut:0,cashOut:0});assert.equal(r.bankRefund,0);assert.equal(r.bankBalance,10000);
 });
 
-test('cancellation refuses unsigned users, missing reasons, unconfigured cash and downstream pool/split/refining/liquidation/retail use',()=>{
+test('cancellation refuses staff, missing reasons, unconfigured cash and downstream pool/split/refining/liquidation/retail use',()=>{
  const r=serverCheck(`
  const errors=[];const attempt=(s=state,c=settings,u=admin,reason='Unpaid')=>{try{preparePurchaseCancellation(s,c,'buy-a',date,reason,u,now);errors.push('ALLOWED');}catch(e){errors.push(e.message);}};
- attempt(state,settings,{...admin,role:'guest'});attempt(state,settings,admin,'');attempt(state,{days:{}});
+ attempt(state,settings,{...admin,role:'staff'});attempt(state,settings,admin,'');attempt(state,{days:{}});
  for(const kind of ['pool','split','refining','liquidation','retail']){
   const s=structuredClone(state);
   if(kind==='pool')s.inventoryPools=[{id:'P',itemIds:['a']}];
@@ -74,7 +74,7 @@ test('cancellation refuses unsigned users, missing reasons, unconfigured cash an
   if(kind==='retail')s.retailSales=[{id:'S',itemId:'a'}];attempt(s);
  }
  return errors;`);
- assert.equal(r.includes('ALLOWED'),false);assert.match(r[0],/Authenticated/);assert.match(r[1],/reason/);assert.match(r[2],/Set current cash/);r.slice(3).forEach(e=>assert.match(e,/linked/));
+ assert.equal(r.includes('ALLOWED'),false);assert.match(r[0],/Administrator/);assert.match(r[1],/reason/);assert.match(r[2],/Set current cash/);r.slice(3).forEach(e=>assert.match(e,/linked/));
 });
 
 test('SQLite transaction atomically guards inventory, audit and cash writes against stale revisions and cash edits',()=>{
@@ -90,9 +90,4 @@ test('SQLite transaction atomically guards inventory, audit and cash writes agai
  database.prepare("UPDATE settings SET value=? WHERE key='cashflow'").run(cashValue);const saved=execute(),duplicate=execute();
  return {staleRevision,staleCash,preserved,saved,duplicate,items:database.prepare('SELECT COUNT(*) AS count FROM inventory').get().count,audits:database.prepare("SELECT COUNT(*) AS count FROM settings WHERE key LIKE 'purchase_cancel:%'").get().count,cash:JSON.parse(database.prepare("SELECT value FROM settings WHERE key='cashflow'").get().value)};`);
  assert.equal(r.staleRevision,false);assert.equal(r.staleCash,false);assert.equal(r.preserved,1);assert.equal(r.saved,true);assert.equal(r.duplicate,false);assert.equal(r.items,0);assert.equal(r.audits,1);assert.equal(r.cash.days['2026-11-08'].balanceBase,10000);
-});
-
- test('staff reversal uses the authenticated staff name and the same cash-return calculation',()=>{
- const r=serverCheck(`const staff={...admin,id:'staff-id',role:'staff',displayName:'Roland'};const p=preparePurchaseCancellation(state,settings,'buy-a',date,'Seller backed out',staff,now);const effective=cashflowRecordsWithCancellations(p.state.stock,[p.cancellation]);return {items:p.state.stock.length,actor:p.cancellation.createdBy,refund:p.cancellation.cashReturned,balance:cashflowBalanceForSettingRecords(effective,date,p.settings.days[date])};`);
- assert.equal(r.items,0);assert.equal(r.actor,'Roland');assert.equal(r.refund,500);assert.equal(r.balance,10000);
 });

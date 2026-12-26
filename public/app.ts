@@ -1292,8 +1292,6 @@ function openAdminEditModal(title, formMarkup, saveAction, deleteAction=''){
 function closeAdminEditModal(){ document.getElementById('admin_edit_modal')?.remove(); }
 function adminEditButton(kind,id){ return isAdmin()?`<button class="btn secondary small" onclick="open${kind}Edit('${id}')">Edit</button>`:''; }
 function adminEditGuard(){ if(!isAdmin()){ toast('Administrator access required'); return false; } return true; }
-function canReversePurchase(){return isAdmin()||currentUser?.role==='staff';}
-function purchaseReversalGuard(){if(!canReversePurchase()){toast('Sign in to reverse a purchase');return false;}return true;}
 
 let deleteConfirmationResolve=null;
 function closeDeleteConfirmation(confirmed=false){
@@ -1583,14 +1581,14 @@ function openCashflowPurchaseCancellation(transactionId){
   openPurchaseCancellation(transaction,snapshot.date||cashflowHistoryDate||cashflowDate,'cashflow');
 }
 function openPurchaseHistoryReversal(transactionId){
-  if(!purchaseReversalGuard()||cashflowPurchaseCancellationBusy)return;
+  if(!adminEditGuard()||cashflowPurchaseCancellationBusy)return;
   const records=db.stock.filter(item=>isPurchaseRecord(item)&&String(item.batchId||item.id)===transactionId);
   if(!records.length){toast('This purchase is no longer available to reverse');return;}
   const first=records[0],recordedAt=Date.parse(String(first.recordedAt??'')),date=Number.isFinite(recordedAt)?cashflowDateStr(new Date(recordedAt)):first.date;
   openPurchaseCancellation({id:transactionId,customerName:first.customerName||'Walk-in',purchaseDate:first.date,itemCount:records.length,payout:records.reduce((sum,item)=>sum+Number(item.payout||0),0),items:records.map(item=>`${item.metal} ${gradeLabel(item.metal,item.karat)}`)},date,'purchase-history');
 }
 function openPurchaseCancellation(transaction,date,source){
-  if(cashflowPurchaseCancellationBusy||(source==='purchase-history'?!purchaseReversalGuard():!adminEditGuard()))return;
+  if(!adminEditGuard()||cashflowPurchaseCancellationBusy)return;
   closeCashflowPurchaseCancellation();
   pendingCashflowPurchaseCancellation={transactionId:transaction.id,date,revision:db._revision,source,compact:source==='purchase-history'};
   const modal=document.createElement('div');modal.id='cashflow_purchase_cancel_modal';modal.className='modal-backdrop';
@@ -1599,8 +1597,7 @@ function openPurchaseCancellation(transaction,date,source){
   document.body.appendChild(modal);modal.querySelector('textarea')?.focus();
 }
 async function submitCashflowPurchaseCancellation(){
-  if(cashflowPurchaseCancellationBusy||!pendingCashflowPurchaseCancellation)return;
-  if(pendingCashflowPurchaseCancellation.source==='purchase-history'?!purchaseReversalGuard():!adminEditGuard())return;
+  if(!adminEditGuard()||cashflowPurchaseCancellationBusy||!pendingCashflowPurchaseCancellation)return;
   const pending={...pendingCashflowPurchaseCancellation},reason=val('cashflow_purchase_cancel_reason').trim();
   if(!reason){toast('Enter a reason for cancelling this purchase');return;}
   cashflowPurchaseCancellationBusy=true;
@@ -5284,12 +5281,11 @@ function purchaseSellerRow(group){
   return `<tr data-dashboard-search="${dashboardSearchValue(group.date,fmtDate(group.date),group.seller,...group.items.flatMap(item=>[item.metal,item.karat,item.itemType,item.status,item.staff,item.batchId]))}"><td data-label="Date">${fmtDate(group.date)}</td><td data-label="Seller"><strong>${esc(group.seller)}</strong></td><td data-label="Items"><div class="purchase-seller-metals">${purchaseSellerMetals(group).map(metal=>{
     const items=group.items.filter(item=>item.metal===metal);
     return `<button type="button" class="purchase-seller-metal" data-purchase-seller-key="${esc(group.key)}" data-purchase-metal="${esc(metal)}" onclick="openPurchaseSellerMetal(this)" aria-label="View ${esc(metal)} items from ${esc(group.seller)} on ${esc(fmtDate(group.date))}"><strong>${esc(metal)}</strong><span class="purchase-metal-count">${items.length}</span></button>`;
-  }).join('')}</div></td><td data-label="Net weight" class="num">${fmtWeight(group.weight)}</td><td data-label="Payout" class="num">${fmtMoney(group.payout)}</td><td data-label="Status">${statuses.length===1?statusPill(statuses[0]):'<span class="hint">Multiple statuses</span>'}</td><td data-label="Details"><div class="purchase-details"><span class="hint">${group.items.length} item${group.items.length===1?'':'s'} · ${receipts.size} receipt${receipts.size===1?'':'s'}</span><div class="form-actions"><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'receipt')">Receipt</button>${isAdmin()?`<button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'edit')">Edit</button>`:''}${canReversePurchase()?`<button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'reverse')">Reverse purchase</button>`:''}</div></div></td></tr>`;
+  }).join('')}</div></td><td data-label="Net weight" class="num">${fmtWeight(group.weight)}</td><td data-label="Payout" class="num">${fmtMoney(group.payout)}</td><td data-label="Status">${statuses.length===1?statusPill(statuses[0]):'<span class="hint">Multiple statuses</span>'}</td><td data-label="Details"><div class="purchase-details"><span class="hint">${group.items.length} item${group.items.length===1?'':'s'} · ${receipts.size} receipt${receipts.size===1?'':'s'}</span><div class="form-actions"><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'receipt')">Receipt</button>${isAdmin()?`<button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'edit')">Edit</button><button type="button" class="btn secondary small" data-purchase-seller-key="${esc(group.key)}" onclick="openPurchaseSellerAction(this,'reverse')">Reverse purchase</button>`:''}</div></div></td></tr>`;
 }
 function openPurchaseSellerAction(button,action){
   if(!['receipt','edit','reverse'].includes(action))return;
-  if(action==='edit'&&!adminEditGuard())return;
-  if(action==='reverse'&&!purchaseReversalGuard())return;
+  if(action!=='receipt'&&!adminEditGuard())return;
   const items=db.stock.filter(item=>isPurchaseRecord(item)&&purchaseHistoryDateMatch(item)&&purchaseSellerKey(item)===button.dataset.purchaseSellerKey).sort(purchaseNewestFirst);
   if(!items.length){toast('These purchases are no longer available in this date range');return;}
   const grouped=new Map();

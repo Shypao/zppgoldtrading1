@@ -8,20 +8,20 @@ async function harness(role='admin',{ok=true,pause=false}={}){
  const base={customerName:'Same seller',date:'2026-12-24',recordedAt:'2026-12-23T19:00:00.000Z',metal:'Gold',karat:'18K',itemType:'Scrap',status:'Available',currentWeight:1,netWeight:1,payout:250,cost:250,paymentMethod:'Cash'};
  db.stock=[{...base,id:'a1',batchId:'buy-a'},{...base,id:'a2',batchId:'buy-a',metal:'Silver',karat:'925'},{...base,id:'b',batchId:'buy-b',payout:900},{...base,id:'old',date:'2026-12-01',batchId:'buy-old'}];if(currentUser.role==='staff')db.stock.push({...base,id:'split-copy',batchId:'buy-a',inventorySplitFromId:'a1'});
  syncCashflow=async()=>{};render=()=>{};
- globalThis.api={anonymousTabs(){const previous=currentUser;currentUser=null;try{return allowedTabs();}finally{currentUser=previous;}},legacy(){db.stock[0].recordedAt=null;db.stock[1].recordedAt=null;},withoutSplit(){db.stock=db.stock.filter(item=>!item.inventorySplitFromId);},tabs:()=>allowedTabs(),history:renderPurchaseHistory,key:()=>purchaseSellerKey(db.stock[0]),seller(action){openPurchaseSellerAction({dataset:{purchaseSellerKey:purchaseSellerKey(db.stock[0])},focus(){}},action);},receipt:openPurchaseReceipt,reverse:openPurchaseHistoryReversal,pending:()=>pendingCashflowPurchaseCancellation,submit:submitCashflowPurchaseCancellation,state:()=>db,scope:()=>purchaseReceiptScope};`,context);
+ globalThis.api={anonymousTabs(){const previous=currentUser;currentUser=null;try{return allowedTabs();}finally{currentUser=previous;}},legacy(){db.stock[0].recordedAt=null;db.stock[1].recordedAt=null;},tabs:()=>allowedTabs(),history:renderPurchaseHistory,key:()=>purchaseSellerKey(db.stock[0]),seller(action){openPurchaseSellerAction({dataset:{purchaseSellerKey:purchaseSellerKey(db.stock[0])},focus(){}},action);},receipt:openPurchaseReceipt,reverse:openPurchaseHistoryReversal,pending:()=>pendingCashflowPurchaseCancellation,submit:submitCashflowPurchaseCancellation,state:()=>db,scope:()=>purchaseReceiptScope};`,context);
  context.toast=message=>messages.push(message);elements.cashflow_purchase_cancel_reason={value:'Seller backed out before payment'};
  return {api:context.api,elements,requests,messages,release};
 }
-test('staff can print and reverse purchases from history without gaining edit access',async()=>{
+test('staff can open Purchase history and print an exact receipt without edit or reversal access',async()=>{
  const {api,elements}=await harness('staff');
  assert.equal(api.anonymousTabs().length,0);assert.ok(api.tabs().some(tab=>tab.id==='purchases'));assert.equal(api.tabs().some(tab=>tab.id==='dashboard'),false);
  const html=api.history();assert.match(html,/openPurchaseSellerAction\(this,'receipt'\)/);
- assert.doesNotMatch(html,/openPurchaseSellerAction\(this,'edit'\)|Download purchase CSV/);
+ assert.doesNotMatch(html,/openPurchaseSellerAction\(this,'edit'\)|openPurchaseSellerAction\(this,'reverse'\)|Download purchase CSV/);
  api.seller('receipt');const picker=elements.purchase_seller_items_modal.innerHTML;
  assert.match(picker,/Choose receipt to print/);assert.match(picker,/data-purchase-action-id="buy-a"/);assert.match(picker,/data-purchase-action-id="buy-b"/);assert.doesNotMatch(picker,/data-purchase-action-id="buy-old"/);
  api.receipt('buy-a');assert.deepEqual(Array.from(api.scope().itemIds),['a1','a2'],'synthetic split rows and other receipts are excluded');
  assert.match(elements.purchase_receipt_modal.innerHTML,/Direct thermal \(RawBT app\)|Print receipt/);
- assert.match(html,/openPurchaseSellerAction\(this,'reverse'\)/);api.seller('reverse');assert.match(elements.purchase_seller_items_modal.innerHTML,/Choose transaction to reverse/);api.reverse('buy-a');assert.equal(api.pending().transactionId,'buy-a');
+ api.reverse('buy-a');assert.equal(api.pending(),null,'staff cannot bypass the hidden reversal action');
 });
 test('Purchase history reversal uses one whole receipt and the original Manila cashflow day',async()=>{
  const {api,elements}=await harness();
@@ -44,5 +44,3 @@ test('failed history reversal leaves the purchases and revision intact',async()=
 });
 
 test('legacy receipts without recorded timestamps reverse against their saved purchase date',async()=>{const {api}=await harness();api.legacy();api.reverse('buy-a');assert.equal(api.pending().date,'2026-12-24');});
-
-test('staff can confirm a history reversal while inventory edit controls remain hidden',async()=>{const {api,requests}=await harness('staff');api.withoutSplit();api.reverse('buy-a');await api.submit();assert.equal(requests.length,1);assert.equal(requests[0].body.source,'purchase-history');assert.deepEqual(Array.from(api.state().stock,item=>item.id),['b','old']);});

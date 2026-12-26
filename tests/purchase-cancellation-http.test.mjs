@@ -27,7 +27,7 @@ test('authenticated cancellation API updates inventory, cashflow and audit once 
   const admin=await request('/api/login?includeState=1',{method:'POST',body:{username:'admin',password:'Testing-cancel-admin'}});
   const staff=await request('/api/login',{method:'POST',body:{username:'staff',password:'Testing-cancel-staff'}});
   assert.equal((await request('/api/cashflow/cancel-purchase',{method:'POST',body:{}})).status,401);
-  assert.equal((await request('/api/cashflow',{method:'PUT',cookie:staff.cookie,body:{date:'2026-01-01',operation:'add',amount:100}})).status,403,'staff reversal does not grant manual cash adjustment access');
+  assert.equal((await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body:{}})).status,403);
   const seed=admin.json.state;
   const recordedAt=new Date(Date.now()-60000).toISOString();
   const date=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(new Date(recordedAt).getTime()-4*3600000));
@@ -36,6 +36,9 @@ test('authenticated cancellation API updates inventory, cashflow and audit once 
   const configured=await request('/api/cashflow',{method:'PUT',cookie:admin.cookie,body:{date,operation:'set',amount:9500,note:'Balance after test buying'}});assert.equal(configured.status,200);
   const ledger=await request('/api/state',{cookie:admin.cookie});
   const body={transactionId:'test-buy',date,revision:ledger.json._revision,reason:'Seller not paid'};
+  const staffDenied=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body});assert.equal(staffDenied.status,403,'even a valid request from an older staff page is rejected');
+  assert.equal((await request('/api/state',{cookie:admin.cookie})).json.stock.length,1);
+  assert.equal((await request('/api/cashflow?date='+date,{cookie:admin.cookie})).json.cashOnHand,9500);
   const stale=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:{...body,revision:0}});assert.equal(stale.status,409);
   const result=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body});
   assert.equal(result.status,200,JSON.stringify(result.json));assert.equal(result.json.cashReturned,500);assert.equal(result.json.state.stock.length,0);
@@ -58,16 +61,14 @@ test('authenticated cancellation API updates inventory, cashflow and audit once 
   assert.deepEqual(staffHistory.json.stock.map(item=>item.batchId),['receipt-a','receipt-b']);
   const historyCash=(await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json;
   const reverseBody={source:'purchase-history',compact:true,transactionId:'receipt-a',date:historyDay,revision:historyLedger._revision,reason:'Seller backed out'};
-  const reversed=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body:{...reverseBody,createdBy:'Spoofed administrator'}});
+  const reversed=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:reverseBody});
   assert.equal(reversed.status,200,JSON.stringify(reversed.json));assert.equal(reversed.json.state,undefined);
   assert.deepEqual(reversed.json.removedItemIds,['reverse-a']);assert.equal(reversed.json.cashReturned,200);assert.equal(reversed.json.revision,historyLedger._revision+1);
   const remaining=(await request('/api/state',{cookie:admin.cookie})).json;
   assert.deepEqual(remaining.stock.map(item=>item.id),['keep-b']);
   const afterHistoryCash=(await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json;
   assert.equal(afterHistoryCash.cashOnHand,historyCash.cashOnHand+200);
-  assert.equal(afterHistoryCash.adjustments.find(item=>item.id==='purchase_cancel:'+historyDay+':receipt-a').createdBy,staff.json.user.displayName,'reversal is attributed to the authenticated staff account');
-  const noReason=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body:{...reverseBody,transactionId:'receipt-b',revision:remaining._revision,reason:''}});assert.equal(noReason.status,400);assert.match(noReason.json.error,/reason/);
-  assert.equal((await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body:reverseBody})).status,409);
+  assert.equal((await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:admin.cookie,body:reverseBody})).status,409);
   assert.equal((await request('/api/cashflow?date='+historyDay,{cookie:admin.cookie})).json.cashOnHand,afterHistoryCash.cashOnHand);
   // Retrying an old Confirm request cannot replay a receipt that was reversed.
   const retryPurchase={batchId:'retry-reversed',revision:remaining._revision,items:[{...historyItem,id:'retry-item',batchId:'retry-reversed',customerId:'',customerName:'',systemRate:200,payout:200,cost:200}]};
@@ -78,14 +79,6 @@ test('authenticated cancellation API updates inventory, cashflow and audit once 
   const staleStaff=(await request('/api/state',{cookie:staff.cookie})).json;staleStaff.stock.push(created.json.items[0]);
   const reinsert=await request('/api/state',{method:'PUT',cookie:staff.cookie,body:staleStaff});assert.equal(reinsert.status,403);assert.match(reinsert.json.error,/reversed purchase/);
   assert.deepEqual((await request('/api/state',{cookie:admin.cookie})).json.stock.map(item=>item.id),['keep-b']);
-  const linkedState=(await request('/api/state',{cookie:admin.cookie})).json;
-  linkedState.stock[0].inventoryPoolId='staff-linked';linkedState.inventoryPools=[{id:'staff-linked',metal:'Silver',karat:'925',itemIds:['keep-b'],originalWeight:1,originalCost:300,remainingWeight:1,remainingCost:300,status:'ACTIVE',onHold:false}];
-  assert.equal((await request('/api/state',{method:'PUT',cookie:admin.cookie,body:linkedState})).status,200);
-  const linkedLedger=(await request('/api/state',{cookie:staff.cookie})).json;
-  const linkedReverse=await request('/api/cashflow/cancel-purchase',{method:'POST',cookie:staff.cookie,body:{...reverseBody,transactionId:'receipt-b',revision:linkedLedger._revision}});
-  assert.equal(linkedReverse.status,400);assert.match(linkedReverse.json.error,/linked/);
-  assert.deepEqual((await request('/api/state',{cookie:admin.cookie})).json.stock.map(item=>item.id),['keep-b']);
-
 
 
 
