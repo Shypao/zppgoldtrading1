@@ -544,7 +544,7 @@ export function preparePurchaseCancellation(
   state: LedgerState, settings: CashflowSettings, transactionId: string, purchaseDate: string,
   reason: string, user: AuthUser, now = new Date(), priorCancellations: PurchaseCancellation[] = []
 ): {state: LedgerState; settings: CashflowSettings; cancellation: PurchaseCancellation} {
-  if(user.role!=='admin')throw new Error('Administrator access required');
+  if(!['admin','staff'].includes(user.role))throw new Error('Authenticated staff or administrator required');
   if(!validDateKey(purchaseDate)||!transactionId)throw new Error('Choose a valid buying transaction');
   if(!reason.trim()||reason.length>500)throw new Error('Enter a cancellation reason (up to 500 characters)');
   const items=state.stock.filter(item=>String(item.batchId??item.id)===transactionId&&cashflowRecordDateKey(item)===purchaseDate&&!item.sourceRefiningBatchId&&!item.inventorySplitFromId);
@@ -1456,7 +1456,7 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       return sendJson(response, 200, await cashflowSnapshot(date));
     }
     if(request.method==='POST'&&url.pathname==='/api/cashflow/cancel-purchase'){
-      if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
+      if(!['admin','staff'].includes(user!.role))return sendJson(response,403,{error:'Purchase reversal access required'});
       const body=await readJsonBody(request) as Record<string,unknown>;
       const state=await loadState();
       if(body.revision!==state._revision)return sendJson(response,409,{error:'The ledger changed. Refresh and try again.'});

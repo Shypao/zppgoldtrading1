@@ -6,7 +6,7 @@ Items linked to pools, splits, liquidation, refining, or retail sales cannot be 
 
 ## Purchase history
 
-Every signed-in staff account has a **Purchase history** menu for viewing and printing original receipts, including Browser print and RawBT. Staff do not receive edit or reversal controls. Administrators also have **Reverse purchase**, which opens the same reason-and-confirmation workflow as Buying cashflow. If a seller/date row contains several receipts, receipt printing and reversal first select one original transaction; metal buttons remain breakdowns only.
+Every signed-in staff account has a **Purchase history** menu for viewing and printing original receipts, including Browser print and RawBT. Staff and administrators can use **Reverse purchase** from this page, with a required reason and confirmation; the audit records the authenticated account name. Inventory editing and manual cash adjustments remain administrator-only. The reversal button opens the same reason-and-confirmation workflow as Buying cashflow. If a seller/date row contains several receipts, receipt printing and reversal first select one original transaction; metal buttons remain breakdowns only.
 
 Purchase history reversal sends a transaction ID and returns only removed inventory IDs, the cash returned, and the new ledger revision. It does not upload or download the whole ledger. Its cashflow date comes from the original timestamp using the 4 AM Manila rollover, even for backdated purchase labels.
 
@@ -24,4 +24,4 @@ If there is no current or previous configured cash balance, a Cash cancellation 
 
 The inventory removal, audit creation, cashflow update, and ledger revision increment run in one SQLite/libSQL write batch. Guards compare both the expected ledger revision and original cashflow settings value. A conflicting edit aborts the transaction. The unique audit key prevents repeat cancellation. Ordinary cash adjustments also compare their original cashflow value before writing, so a stale adjustment cannot overwrite a reversal.
 
-Tests cover isolated HTTP authentication, admin-only authorization, actual SQLite rollback, repeated requests, cash and non-cash purchases, latest-set baselines, movement resets, historical carry-over, later purchases, and downstream inventory links. They use synthetic data in temporary databases and do not change production records.
+Tests cover isolated HTTP authentication, staff/admin reversal authorization and admin-only manual cash adjustments, actual SQLite rollback, repeated requests, cash and non-cash purchases, latest-set baselines, movement resets, historical carry-over, later purchases, and downstream inventory links. They use synthetic data in temporary databases and do not change production records.
