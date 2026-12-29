@@ -4531,7 +4531,23 @@ async function submitLiquidationBatch(batchId){
   if(!prepared.length||prepared.some(({line,item})=>!item||(line.pooledAllocation
     ? Number(line.weight)<=0||Number(line.cost)<0||Number(item.currentWeight)+Number(line.weight)>Number(item.netWeight)+Number(item.inventoryWeightAdjustment||0)+0.005
     : item.status!=='For Liquidation'||item.liquidationBatchId!==batch.id||Math.abs(Number(item.currentWeight)-Number(line.weight))>.005||Math.abs(Number(item.cost)-Number(line.cost))>.01))){
-    toast('One or more batch items changed. Refresh and try again.');return;
+    transactionDialogFeedback('liquidation_complete','One or more batch items changed. Refresh the ledger and review the latest batch.',true);return;
+  }
+  if(typeof location!=='undefined'&&(location.protocol==='http:'||location.protocol==='https:')){
+    const modal=document.getElementById('complete_liquidation_batch_modal');
+    const operationId=modal?.dataset?.operationId||uid('liquidation');if(modal?.dataset)modal.dataset.operationId=operationId;
+    const button=document.getElementById('complete_batch_submit');liquidationRecordingBusy=true;if(button){button.disabled=true;button.textContent='Recording…';}
+    try{
+      const response=await fetch('/api/liquidation-complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operationId,batchId,revision:db._revision,date,totalSold,paymentStatus:val('complete_batch_payment'),notes:val('complete_batch_notes')})});
+      const result=await response.json().catch(()=>null);
+      if(!response.ok)throw new Error(result?.error||`Liquidation save failed (HTTP ${response.status}). Refresh the ledger before retrying.`);
+      if(!result?.record||!Number.isInteger(result.revision)||!Array.isArray(result.stock)||!Array.isArray(result.pools))throw new Error('The server did not confirm the recording. Refresh and check Liquidation history before retrying.');
+      for(const [key,records] of [['stock',result.stock],['inventoryPools',result.pools]]){const patches=new Map(records.map(item=>[item.id,item]));db[key]=db[key].map(item=>patches.get(item.id)||item);}
+      db.liquidations=db.liquidations.filter(item=>item.id!==result.record.id).concat([result.record]);db.liquidationBatches=db.liquidationBatches.filter(item=>item.id!==result.removedBatchId);db._revision=result.revision;
+      closeCompleteLiquidationBatch();render();toast(`Liquidation ${result.record.id} recorded`);
+    }catch(error){transactionDialogFeedback('liquidation_complete',error.message||'Could not confirm the save. Refresh and check Liquidation history before retrying.',true);}
+    finally{liquidationRecordingBusy=false;if(button){button.disabled=false;button.textContent='Record liquidation';}}
+    return;
   }
   const beforeState=JSON.parse(JSON.stringify(db));
   const button=document.getElementById('complete_batch_submit');liquidationRecordingBusy=true;if(button){button.disabled=true;button.textContent='Recording…';}

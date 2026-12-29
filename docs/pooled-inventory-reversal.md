@@ -23,3 +23,9 @@ Purchase reversal retains its existing current-business-day cash refund, origina
 ## Regression verification
 
 Tests use synthetic fixtures and isolated SQLite databases. Coverage includes single-row inventory/liquidation display, source detail visibility, purity breakdowns, entire and partial restoration, cost overrides, component acquisition reconciliation, selected-receipt cancellation, cash/non-cash behavior, downstream dependency rejection, staff authorization, stale revisions, duplicate audits/requests, failure rollback, and reserved sale IDs. Production financial records are not used as test data.
+
+## Batch-only recording
+
+`POST /api/liquidation-complete` accepts only the operation ID, batch ID, expected revision, sale date, total proceeds, payment status, and notes. The server derives weights, acquisition costs, proportional proceeds, pool identities, and the recorded administrator from its current ledger. The browser no longer uploads its full ledger when recording a liquidation, avoiding the production HTTP 413 request-size limit. Existing offline/local storage behavior remains available.
+
+Completion atomically inserts an operation audit (`liquidation_completion:<operation ID>`), updates only the affected inventory/pools, records one sale, removes the open batch, and advances the ledger revision. The source batch is retained in the audit. Duplicate requests and revision conflicts cannot record or consume inventory twice. Sale ID generation reserves archived reversed IDs. Paid/Pending cashflow and pooled reversal rules remain unchanged.

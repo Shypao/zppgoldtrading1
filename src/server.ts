@@ -545,6 +545,63 @@ async function loadCashflowState(): Promise<LedgerState> {
   const state=await loadState();
   return {...state,stock:cashflowRecordsWithCancellations(state.stock,await loadPurchaseCancellations())};
 }
+// Complete only the selected batch. Never accept a client-supplied ledger or cost.
+export function prepareLiquidationCompletion(state:LedgerState,body:Record<string,unknown>,user:AuthUser,reservedIds:string[]=[]){
+  if(user.role!=='admin')throw new PurchaseSaveError('Administrator access required',403);
+  if(!Number.isInteger(body.revision)||body.revision!==state._revision)throw new PurchaseSaveError('The ledger changed. Refresh the ledger and review the batch before recording.',409);
+  const operationId=String(body.operationId||''),batchId=String(body.batchId||''),date=String(body.date||''),totalSold=Number(body.totalSold),paymentStatus=String(body.paymentStatus||'');
+  if(!/^[a-zA-Z0-9_-]{8,128}$/.test(operationId))throw new PurchaseSaveError('Invalid recording request. Reopen the batch and try again.',400);
+  if(!validDateKey(date)||!Number.isFinite(totalSold)||totalSold<=0||totalSold>Number.MAX_SAFE_INTEGER/100||!['Pending','Partially Paid','Paid'].includes(paymentStatus))throw new PurchaseSaveError('Enter a valid sale date, total sold amount and payment status.',400);
+  const next=structuredClone(state),batch=next.liquidationBatches.find(record=>record.id===batchId);
+  if(!batch)throw new PurchaseSaveError('This batch was already recorded or is no longer available. Refresh and check Liquidation history.',409);
+  const stock=new Map(next.stock.map(item=>[item.id,item])),allocations=Array.isArray(batch.lines)?batch.lines as LedgerRecord[]:[];
+  if(!allocations.length)throw new PurchaseSaveError('The batch has no inventory allocations.',400);
+  const groupedWeight=new Map<string,number>();
+  for(const line of allocations){
+    const item=stock.get(String(line.itemId)),weight=Number(line.weight),cost=Number(line.cost);
+    if(!item||!Number.isFinite(weight)||weight<=0||!Number.isFinite(cost)||cost<0)throw new PurchaseSaveError('A batch inventory allocation is invalid. Refresh and review the batch.',409);
+    groupedWeight.set(item.id,(groupedWeight.get(item.id)||0)+weight);
+    if(line.pooledAllocation){
+      if(Number(item.currentWeight)+(groupedWeight.get(item.id)||0)>Number(item.netWeight)+Number(item.inventoryWeightAdjustment||0)+.005)throw new PurchaseSaveError('The allocated inventory weight changed. Refresh and review the batch.',409);
+    }else if(item.status!=='For Liquidation'||item.liquidationBatchId!==batch.id||Math.abs(Number(item.currentWeight)-weight)>.005||Math.abs(Number(item.cost)-cost)>.01)throw new PurchaseSaveError('One or more batch items changed. Refresh and review the batch.',409);
+  }
+  const round=(value:number)=>Math.round(value*100)/100;
+  const totalWeight=round(allocations.reduce((sum,line)=>sum+Number(line.weight),0)),totalCost=round(allocations.reduce((sum,line)=>sum+Number(line.cost),0)),proceeds=round(totalSold);
+  let allocatedSold=0,allocatedBasis=0;
+  const lines=allocations.map((line,index)=>{
+    const item=stock.get(String(line.itemId))!,weight=Number(line.weight),cost=Number(line.cost);
+    allocatedBasis+=totalCost>0?cost:weight;
+    const target=index===allocations.length-1?proceeds:round(proceeds*Math.min(1,allocatedBasis/(totalCost>0?totalCost:totalWeight)));
+    const amount=round(target-allocatedSold);allocatedSold=target;
+    if(!line.pooledAllocation){item.currentWeight=0;item.cost=0;item.status='Liquidated';delete item.liquidationBatchId;}
+    return {itemId:item.id,assay:item.karat,weight:round(weight),sellingAmount:amount,sellingRate:round(amount/weight),proceeds:amount,costPortion:round(cost),automaticCost:line.automaticCost??null,originalCost:line.originalCost??null,costBasisOverridden:line.costBasisOverridden===true,previousStatus:line.previousStatus||'Available',pooledAllocation:line.pooledAllocation===true,partialAllocation:line.partialAllocation===true,sourcePoolId:line.sourcePoolId||null,originalSourcePoolId:line.originalSourcePoolId||null};
+  });
+  const poolIds=[...new Set(lines.map(line=>String(line.sourcePoolId||batch.poolId||stock.get(line.itemId)!.inventoryPoolId||'')).filter(Boolean))];
+  for(const id of poolIds){
+    const pool=next.inventoryPools.find(pool=>pool.id===id);if(!pool)throw new PurchaseSaveError('A source pool changed. Refresh and review the batch.',409);
+    const items=(pool.itemIds as string[]).map(id=>stock.get(id)!);
+    pool.remainingWeight=round(items.reduce((sum,item)=>sum+Number(item.currentWeight||0),0));pool.remainingCost=round(items.reduce((sum,item)=>sum+Number(item.cost||0),0));
+    pool.status=Number(pool.remainingWeight)<=0?'FULLY LIQUIDATED':pool.onHold?'ON HOLD':Number(pool.remainingWeight)<Number(pool.originalWeight)+Number(pool.weightAdjustment||0)-.005?'PARTIALLY LIQUIDATED':'ACTIVE';
+  }
+  const maximum=[...next.liquidations.map(record=>record.id),...reservedIds].reduce((maximum,id)=>{const match=String(id).match(/^L-?(\d+)$/);return match?Math.max(maximum,Number(match[1])):maximum;},0);
+  const id=`L-${String(maximum+1).padStart(4,'0')}`,rates=[...new Set(lines.map(line=>line.sellingRate))],pool=next.inventoryPools.find(pool=>pool.id===batch.poolId);
+  const record:LedgerRecord={id,batchId:batch.id,batchName:batch.name,poolId:batch.poolId||null,originalPoolId:batch.originalPoolId||null,poolIds,poolName:batch.poolName||'',date,metal:batch.metal,buyer:batch.buyer,itemCount:lines.reduce((set,line)=>set.add(String(line.sourcePoolId||batch.poolId||line.itemId)),new Set<string>()).size,sellingRate:rates.length===1?rates[0]:null,releasedWeight:totalWeight,proceeds,paymentStatus,cost:totalCost,margin:round(proceeds-totalCost),profitMargin:totalCost?round((proceeds-totalCost)/totalCost*100):0,lines,remainingPoolWeight:pool?.remainingWeight,remainingPoolCost:pool?.remainingCost,remarks:String(body.notes||'').trim(),createdBy:user.displayName,recordedAt:new Date().toISOString()};
+  next.liquidations.push(record);next.liquidationBatches=next.liquidationBatches.filter(item=>item.id!==batch.id);next._revision=Number(state._revision)+1;validateLedgerIntegrity(next);
+  return {state:next,result:{ok:true,revision:next._revision,record,removedBatchId:batch.id,stock:next.stock.filter(item=>lines.some(line=>!line.pooledAllocation&&line.itemId===item.id)),pools:next.inventoryPools.filter(pool=>poolIds.includes(pool.id))},audit:{operationId,batchId:batch.id,liquidationId:id,sourceBatch:structuredClone(batch),createdAt:record.recordedAt,createdBy:user.displayName}};
+}
+
+export function liquidationCompletionStatements(state:LedgerState,prepared:ReturnType<typeof prepareLiquidationCompletion>):SqlStatement[]{
+  return [
+    {sql:"INSERT INTO settings(key,value) SELECT 'liquidation_completion_guard',NULL WHERE COALESCE(CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER),0)!=?",args:[Number(state._revision)]},
+    {sql:'INSERT INTO settings(key,value) VALUES (?,?)',args:[`liquidation_completion:${prepared.audit.operationId}`,JSON.stringify(prepared.audit)]},
+    ...prepared.result.stock.map(item=>({sql:'UPDATE inventory SET data=? WHERE id=?',args:[JSON.stringify(item),item.id]})),
+    ...prepared.result.pools.map(pool=>({sql:'UPDATE inventory_pools SET data=? WHERE id=?',args:[JSON.stringify(pool),pool.id]})),
+    {sql:'INSERT INTO liquidations(id,data) VALUES (?,?)',args:[prepared.result.record.id,JSON.stringify(prepared.result.record)]},
+    {sql:'DELETE FROM liquidation_batches WHERE id=?',args:[prepared.result.removedBatchId]},
+    {sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(prepared.state._revision)]}
+  ];
+}
+
 export function prepareLiquidationReversal(state:LedgerState,id:string,reason:string,user:AuthUser){
   if(user.role!=='admin')throw new Error('Administrator access required');
   if(!reason.trim()||reason.length>500)throw new Error('Enter a reversal reason (up to 500 characters)');
@@ -1544,6 +1601,18 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       const date = url.searchParams.get('date') || manilaCashflowDateKey();
       if (!validDateKey(date)) return sendJson(response, 400, { error: 'Invalid cashflow date' });
       return sendJson(response, 200, await cashflowSnapshot(date));
+    }
+    if(request.method==='POST'&&url.pathname==='/api/liquidation-complete'){
+      if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
+      const body=await readJsonBody(request) as Record<string,unknown>;
+      const [state,archived,prior]=await Promise.all([loadState(),dbAll<{key:string}>("SELECT key FROM settings WHERE key GLOB 'liquidation_reversal:*'"),dbGet<{value:string}>('SELECT value FROM settings WHERE key=?',[`liquidation_completion:${String(body.operationId||'')}`])]);
+      if(prior)return sendJson(response,409,{error:'This liquidation request was already recorded. Refresh and check Liquidation history before retrying.'});
+      let prepared:ReturnType<typeof prepareLiquidationCompletion>;
+      try{prepared=prepareLiquidationCompletion(state,body,user!,archived.map(row=>row.key.slice('liquidation_reversal:'.length)));}
+      catch(error){return sendJson(response,error instanceof PurchaseSaveError?error.status:400,{error:error instanceof Error?error.message:'Cannot record liquidation'});}
+      try{await dbBatch(liquidationCompletionStatements(state,prepared));}
+      catch(error){if(/constraint|liquidation_completion_guard/i.test(String(error)))return sendJson(response,409,{error:'The ledger changed or this batch was already recorded. Refresh and check Liquidation history.'});throw error;}
+      return sendJson(response,200,prepared.result);
     }
     if(request.method==='POST'&&url.pathname==='/api/liquidation-reversal'){
       if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
