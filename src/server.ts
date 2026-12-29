@@ -638,8 +638,9 @@ export function prepareLiquidationReturn(state:LedgerState,body:Record<string,un
   const stock=new Map(next.stock.map(item=>[item.id,item])),allLines=batch.lines as LedgerRecord[];
   const selected=itemId?allLines.find(line=>line.itemId===itemId):null;
   if(itemId&&!selected)throw new PurchaseSaveError('This item is no longer in the open batch. Refresh before retrying.',409);
-  const selectedPool=selected?String(selected.sourcePoolId||batch.poolId||stock.get(String(selected.itemId))?.inventoryPoolId||''):'';
-  const lines=allLines.filter(line=>!itemId||(selectedPool?String(line.sourcePoolId||batch.poolId||stock.get(String(line.itemId))?.inventoryPoolId||'')===selectedPool:line.itemId===itemId));
+  const sourcePool=(line:LedgerRecord)=>String(line.sourcePoolId||(line.pooledAllocation?(stock.get(String(line.itemId))?.inventoryPoolId||batch.poolId||''):'')||'');
+  const selectedPool=selected?sourcePool(selected):'';
+  const lines=allLines.filter(line=>!itemId||(selectedPool?sourcePool(line)===selectedPool:line.itemId===itemId));
   const pools=new Set<string>(),ids=new Set<string>();
   for(const line of lines){
     const item=stock.get(String(line.itemId)),weight=Number(line.weight),cost=Number(line.cost);
@@ -661,7 +662,7 @@ export function prepareLiquidationReturn(state:LedgerState,body:Record<string,un
   reconcileRestoredLiquidationPools(next,pools,lines);
   batch.lines=allLines.filter(line=>!lines.includes(line));delete batch.buyerOffer;
   const remaining=batch.lines as LedgerRecord[];
-  if(remaining.length){const metals=new Set(remaining.map(line=>String(stock.get(String(line.itemId))!.metal)));batch.metal=metals.size===1?[...metals][0]:'Mixed';}
+  if(remaining.length){const metals=new Set(remaining.map(line=>String(stock.get(String(line.itemId))!.metal)));batch.metal=metals.size===1?[...metals][0]:'Mixed';batch.poolIds=[...new Set(remaining.map(sourcePool).filter(Boolean))];if(batch.poolId&&!(batch.poolIds as string[]).includes(String(batch.poolId))){batch.originalPoolId=batch.originalPoolId||batch.poolId;delete batch.poolId;delete batch.poolName;}}
   else next.liquidationBatches=next.liquidationBatches.filter(item=>item.id!==batch.id);
   next._revision=Number(state._revision)+1;validateLedgerIntegrity(next);
   return {state:next,result:{ok:true,revision:next._revision,stock:next.stock.filter(item=>ids.has(item.id)||pools.has(String(item.inventoryPoolId))),pools:next.inventoryPools.filter(pool=>pools.has(pool.id)),batch:remaining.length?batch:null,removedBatchId:remaining.length?null:batch.id},audit:{operationId,batchId,sourceBatch:structuredClone(state.liquidationBatches.find(item=>item.id===batchId)),returnedLines:structuredClone(lines),createdAt:new Date().toISOString(),createdBy:user.displayName}};

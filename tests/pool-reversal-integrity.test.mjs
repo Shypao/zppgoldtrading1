@@ -128,3 +128,12 @@ test('open-batch return is atomic, preserves one pool and does not touch sale or
  assert.equal(execute([...statements,{sql:'INSERT INTO absent_table VALUES (1)'}]),false);assert.equal(JSON.parse(database.prepare('SELECT data FROM inventory_pools').get().data).remainingWeight,0);assert.equal(database.prepare('SELECT COUNT(*) AS n FROM liquidation_batches').get().n,1);assert.equal(database.prepare("SELECT COUNT(*) AS n FROM settings WHERE key GLOB 'liquidation_return:*'").get().n,0);
  assert.equal(execute(statements),true);assert.equal(execute(statements),false);assert.equal(JSON.parse(database.prepare('SELECT data FROM inventory_pools').get().data).remainingWeight,5);assert.equal(database.prepare("SELECT value FROM settings WHERE key='cashflow'").get().value,'unchanged');
 `));
+
+
+test('returning from a mixed batch leaves unrelated stock committed and clears stale pool metadata',()=>check(`
+ state.liquidations=[];state.stock.push({id:'unrelated',batchId:'buy-unrelated',metal:'Gold',karat:'18K',itemType:'Scrap',netWeight:1,currentWeight:1,payout:50,cost:50,status:'For Liquidation',liquidationBatchId:'LB-0001'});
+ state.liquidationBatches=[{id:'LB-0001',name:'Pool and individual',metal:'Gold',poolId:pool.id,buyer:'Buyer',lines:[...sale.lines.map(line=>({...line,cost:line.costPortion})),{itemId:'unrelated',previousStatus:'Available',weight:1,cost:50}]}];
+ const single=prepareLiquidationReturn(state,{operationId:'return_single_mixed',batchId:'LB-0001',itemId:'unrelated',revision:3},admin);assert.deepEqual(single.result.stock.map(item=>item.id),['unrelated']);assert.equal(single.result.batch.lines.length,2);assert.equal(single.state.inventoryPools[0].remainingWeight,0);
+ const pooled=prepareLiquidationReturn(state,{operationId:'return_pool_mixed',batchId:'LB-0001',itemId:'a',revision:3},admin);assert.equal(pooled.result.pools[0].remainingWeight,5);assert.deepEqual(pooled.result.batch.lines.map(line=>line.itemId),['unrelated']);assert.equal(pooled.result.batch.poolId,undefined);assert.equal(pooled.result.batch.originalPoolId,pool.id);assert.equal(pooled.state.stock.find(item=>item.id==='unrelated').status,'For Liquidation');
+ const cancelled=preparePurchaseCancellation(pooled.state,settings,'buy-a',date,'Backout',admin,now);validateLedgerIntegrity(cancelled.state);assert.equal(cancelled.state.stock.find(item=>item.id==='unrelated').status,'For Liquidation');assert.equal(cancelled.cancellation.cashReturned,1000);
+`));
