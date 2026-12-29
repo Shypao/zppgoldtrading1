@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtemp,mkdir,copyFile,symlink,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,copyFile,symlink,rm,realpath,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import test from 'node:test';
+import vm from 'node:vm';
 
 test('liquidation reversal API preserves a consolidated pool, rejects replay and reconciles financial totals',async()=>{
  const dir=await realpath(await mkdtemp(path.join(tmpdir(),'zp-cancel-http-')));
@@ -47,6 +48,20 @@ test('liquidation reversal API preserves a consolidated pool, rejects replay and
   const restored=(await request('/api/state',{cookie:admin.cookie})).json;
   assert.equal(restored.liquidations.length,0);assert.deepEqual(restored._reversedLiquidationIds,['L-0001']);
   assert.deepEqual(restored.stock.map(item=>item.inventoryPoolId),['POOL-0001','POOL-0001']);
+  // Render the real frontend with the ledger reloaded from SQLite after reversal.
+  // Historical source records must remain in storage, but never become separate active rows.
+  const clientSource=(await readFile(new URL('../public/app.js',import.meta.url),'utf8')).replace(/initializeAuth\(\);\s*$/,'');
+  const context=vm.createContext({console,document:{getElementById(){return null;},querySelectorAll(){return [];}},setTimeout(){return 0;},clearTimeout(){}});
+  vm.runInContext(clientSource+`;globalThis.verifyInventory=state=>{
+    db=state;currentUser={role:'admin',displayName:'Admin'};inventorySelectedDate='All';inventorySearch='';invFilter={metal:'All',karat:'All',type:'All',status:'All'};
+    return {rows:JSON.parse(JSON.stringify(inventoryDisplayRows(db.stock.filter(activeInventoryRecord)))) ,html:renderInventory()};
+  };`,context);
+  const view=context.verifyInventory(structuredClone(restored));
+  assert.equal(restored.stock.length,2,'both original purchases remain traceable');
+  assert.equal(view.rows.length,1,'the actual Inventory frontend shows exactly one consolidated pool');
+  assert.equal(view.rows[0].id,'POOL-0001');assert.equal(view.rows[0].currentWeight,5);assert.equal(view.rows[0].cost,3000);assert.equal(view.rows[0].karat,'Mixed');
+  assert.equal((view.html.match(/data-inventory-pool-id="POOL-0001"/g)||[]).length,1);
+  assert.doesNotMatch(view.html,/data-inventory-move-id="[ab]"/,'source items are not separately selectable stock');
   const after=(await request('/api/cashflow?date='+date,{cookie:admin.cookie})).json;assert.equal(after.cashSales,0);assert.equal(after.cashIn,before.cashIn-3500);assert.equal(after.cashOnHand,before.cashOnHand);
   const replay=structuredClone(current);replay._revision=restored._revision;
   const rejected=await request('/api/state',{method:'PUT',cookie:admin.cookie,body:replay});assert.equal(rejected.status,409);assert.match(rejected.json.error,/reversed liquidation/);
