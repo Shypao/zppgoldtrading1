@@ -71,7 +71,8 @@ function liquidationDisplayId(id){
   return match?`L${match[1]}`:String(id||'');
 }
 function nextSequenceId(prefix,records){
-  const maximum=records.reduce((max,record)=>{
+  const reserved=prefix==='L'?(db._reversedLiquidationIds||[]).map(id=>({id})):[];
+  const maximum=[...records,...reserved].reduce((max,record)=>{
     const match=String(record.id||'').match(new RegExp(`^${prefix}-(\\d+)$`));
     return match?Math.max(max,Number(match[1])):max;
   },0);
@@ -1283,7 +1284,7 @@ function openAdminEditModal(title, formMarkup, saveAction, deleteAction=''){
   modal.innerHTML=`<div class="edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin_edit_title">
     <div class="summary-modal-head"><div><div class="eyebrow">Administrator edit</div><h2 id="admin_edit_title">${esc(title)}</h2></div><button class="modal-close" onclick="closeAdminEditModal()" aria-label="Close">×</button></div>
     ${formMarkup}
-    <div class="form-actions">${deleteAction?`<button class="btn danger" onclick="${deleteAction}()">Delete record</button>`:''}<button class="btn secondary" onclick="closeAdminEditModal()">Cancel</button><button class="btn" onclick="${saveAction}()">Save changes</button></div>
+    <div class="form-actions">${deleteAction?`<button class="btn danger" onclick="${deleteAction}()">${deleteAction==='deleteLiquidationRecord'?'Reverse liquidation':'Delete record'}</button>`:''}<button class="btn secondary" onclick="closeAdminEditModal()">Cancel</button><button class="btn" onclick="${saveAction}()">Save changes</button></div>
   </div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closeAdminEditModal();});
   document.body.appendChild(modal);
@@ -1592,7 +1593,7 @@ function openPurchaseCancellation(transaction,date,source){
   closeCashflowPurchaseCancellation();
   pendingCashflowPurchaseCancellation={transactionId:transaction.id,date,revision:db._revision,source,compact:source==='purchase-history'};
   const modal=document.createElement('div');modal.id='cashflow_purchase_cancel_modal';modal.className='modal-backdrop';
-  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate||pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Items already linked to pools, liquidation, refining, or splits must be returned first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><div class="form-actions"><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
+  modal.innerHTML=`<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate||pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Only this receipt is cancelled. Unused pool components are detached without cancelling other purchases. Reverse linked liquidation, refining, or splits first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><div class="form-actions"><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
   modal.addEventListener('click',event=>{if(event.target===modal)closeCashflowPurchaseCancellation();});
   document.body.appendChild(modal);modal.querySelector('textarea')?.focus();
 }
@@ -1609,7 +1610,7 @@ async function submitCashflowPurchaseCancellation(){
     if(result.state)db=result.state;
     else{
       if(!Number.isInteger(result.revision)||!Array.isArray(result.removedItemIds))throw new Error('Could not confirm reversal. Refresh before retrying.');
-      const removed=new Set(result.removedItemIds);db.stock=db.stock.filter(item=>!removed.has(item.id));db._revision=result.revision;
+      const removed=new Set(result.removedItemIds);db.stock=db.stock.filter(item=>!removed.has(item.id));if(Array.isArray(result.inventoryPools))db.inventoryPools=result.inventoryPools;db._revision=result.revision;
     }
     ensureShape();cashflowPurchaseCancellationBusy=false;closeCashflowPurchaseCancellation();
     if(pending.source==='purchase-history')closePurchaseSellerItems();
@@ -3752,7 +3753,7 @@ function openInventoryPoolEdit(id){
     <div class="field"><label>Item type</label><select id="edit_pool_type"><option ${itemType==='Jewelry'?'selected':''}>Jewelry</option><option ${itemType==='Scrap'?'selected':''}>Scrap</option>${itemType==='Mixed'?'<option selected>Mixed</option>':''}</select></div>
     <div class="field span-2"><label>Remarks</label><textarea id="edit_pool_remarks">${esc(pool.notes||'')}</textarea></div>
   </div><div class="form-actions" style="justify-content:flex-start;margin-top:10px;"><button type="button" class="btn secondary small" onclick="openInventoryPoolSplitModal('${esc(pool.id)}')">Split Pool</button><span class="form-note">Separate part of the pooled balance into a new pool.</span></div><p class="form-note">Changes apply to the pooled balance while every original inventory record remains traceable.</p>
-  <section style="margin-top:20px;padding-top:16px;border-top:2px solid var(--line);">${composition.metal!=='Mixed'&&composition.karat!=='Mixed'?`<h3>Pool item</h3><div class="move-confirmation-summary"><div><span>Item</span><strong>${esc(composition.metal)} ${esc(gradeLabel(composition.metal,composition.karat))}</strong></div><div><span>Items</span><strong>1</strong></div><div><span>Weight</span><strong>${fmtWeight(snapshot.weight)}</strong></div><div><span>Cost</span><strong>${fmtMoney(snapshot.cost)}</strong></div></div>`:''}</section>`,'saveInventoryPoolEdit');
+  <section style="margin-top:20px;padding-top:16px;border-top:2px solid var(--line);">${composition.metal!=='Mixed'&&composition.karat!=='Mixed'?`<h3>Pool item</h3><div class="move-confirmation-summary"><div><span>Item</span><strong>${esc(composition.metal)} ${esc(gradeLabel(composition.metal,composition.karat))}</strong></div><div><span>Items</span><strong>1</strong></div><div><span>Weight</span><strong>${fmtWeight(snapshot.weight)}</strong></div><div><span>Cost</span><strong>${fmtMoney(snapshot.cost)}</strong></div></div>`:''}<details><summary>Original component items · ${snapshot.items.length}</summary><div class="table-wrap"><table><thead><tr><th>Purchase item</th><th>Purity</th><th>Current weight</th><th>Cost</th></tr></thead><tbody>${snapshot.items.map(item=>`<tr><td>${esc(item.id)}</td><td>${esc(gradeLabel(item.metal,item.karat))}</td><td>${fmtWeight(item.currentWeight)}</td><td>${fmtMoneyExact(item.cost)}</td></tr>`).join('')}</tbody></table></div></details></section>`,'saveInventoryPoolEdit');
 }
 function togglePoolEditCustomPurity(){
   const custom=val('edit_pool_karat')==='__custom__';
@@ -4148,20 +4149,22 @@ function compareLiquidationGrades(a,b){
   const valueDelta=liquidationGradeValue(b.metal,bKey)-liquidationGradeValue(a.metal,aKey);
   return Math.abs(valueDelta)>0.001?valueDelta:gradeSortIndex(a.metal,aKey)-gradeSortIndex(b.metal,bKey);
 }
-function liquidationDisplayLines(record,stockById=new Map(db.stock.map(item=>[item.id,item])),renderContext=null){
-  if(renderContext?.displayLines.has(record))return renderContext.displayLines.get(record);
+function liquidationDisplayLines(record,stockById=new Map(db.stock.map(item=>[item.id,item])),renderContext=null,consolidate=true){
+  if(consolidate&&renderContext?.displayLines.has(record))return renderContext.displayLines.get(record);
   const rows=[],groups=new Map();
   for(const line of record.lines||[]){
     const item=stockById.get(line.itemId)||{};
     const poolId=line.sourcePoolId||line.originalSourcePoolId||(line.pooledAllocation?(record.poolId||record.originalPoolId||item.inventoryPoolId):'');
     if(!poolId){rows.push({...line,sourceLines:[line]});continue;}
     const metal=item.metal||record.metal,karat=line.assay||item.karat||'';
-    const key=JSON.stringify([poolId,metal,karat]);
+    const key=JSON.stringify(consolidate?[poolId]:[poolId,metal,karat]);
     let row=groups.get(key);
     if(!row){
       row={...line,weight:0,cost:0,costPortion:0,sellingAmount:0,proceeds:0,sourceLines:[],displayPoolId:poolId,displayItem:{...item,metal,karat,customerName:'',itemType:'Pooled inventory'}};
       groups.set(key,row);rows.push(row);
     }
+    if(row.displayItem.metal!==metal)row.displayItem.metal='Mixed';
+    if(row.displayItem.karat!==karat){row.displayItem.karat='Mixed';row.assay='Mixed';}
     row.sourceLines.push(line);
     row.weight=roundWeight(row.weight+Number(line.weight||0));
     row.cost=roundMoney(row.cost+Number(line.cost||0));
@@ -4169,14 +4172,14 @@ function liquidationDisplayLines(record,stockById=new Map(db.stock.map(item=>[it
     const amount=Number(line.sellingAmount??line.proceeds??(Number(line.weight)*Number(line.sellingRate||record.sellingRate)))||0;
     row.sellingAmount=roundMoney(row.sellingAmount+amount);row.proceeds=row.sellingAmount;
   }
-  renderContext?.displayLines.set(record,rows);
+  if(consolidate)renderContext?.displayLines.set(record,rows);
   return rows;
 }
 function liquidationItemCount(record,stockById,renderContext=null){return record.lines?.length?liquidationDisplayLines(record,stockById,renderContext).length:Number(record.itemCount||0);}
 function liquidationBatchKaratTotals(batch,stockById=new Map(db.stock.map(item=>[item.id,item])),renderContext=null){
   if(renderContext?.karatTotals.has(batch))return renderContext.karatTotals.get(batch);
   const totals=new Map();
-  liquidationDisplayLines(batch,stockById,renderContext).forEach(line=>{
+  liquidationDisplayLines(batch,stockById,renderContext,false).forEach(line=>{
     const item=line.displayItem||stockById.get(line.itemId)||{};
     const metal=item.metal||batch.metal||'Unknown';
     const gradeKey=line.assay||item.karat||'Unknown',grade=gradeLabel(metal,gradeKey);
@@ -4204,7 +4207,7 @@ function liquidationBatchWeightOptions(batch,stockById=new Map(db.stock.map(item
 function closeLiquidationItemBreakdown(){document.getElementById('liquidation_item_breakdown')?.remove();}
 function openLiquidationItemBreakdown(batchId,metal='',grade=''){
   const batch=db.liquidationBatches.find(record=>record.id===batchId);if(!batch)return;
-  const rows=liquidationDisplayLines(batch).filter(line=>{
+  const rows=liquidationDisplayLines(batch,undefined,null,false).filter(line=>{
     const item=line.displayItem||db.stock.find(stock=>stock.id===line.itemId)||{};
     return (!metal||(item.metal||batch.metal)===metal)&&(!grade||(line.assay||item.karat)===grade);
   });
@@ -4469,6 +4472,7 @@ function openLiquidationDetails(id){
       const amount=Number(line.sellingAmount??line.proceeds??(Number(line.weight)*Number(line.sellingRate||record.sellingRate)))||0;
       return `<tr><td><strong>${esc(item.metal||record.metal)} ${esc(line.assay||item.karat||'')}</strong><br><span class="form-note">${esc(item.itemType||'Inventory item')} · ${esc(line.displayPoolId||line.itemId)}</span></td><td>${esc(item.customerName||'—')}</td><td class="num">${fmtWeight(line.weight)}</td><td class="num">${fmtMoney(line.costPortion)}</td><td class="num">${fmtMoney(amount)}</td></tr>`;
     }).join('')}</tbody></table></div>`:'<div class="empty-note">Detailed item links are unavailable for this older liquidation record.</div>'}
+    ${lines.some(line=>line.displayPoolId)?`<details><summary>Original pool component allocations</summary><div class="table-wrap"><table><thead><tr><th>Pool</th><th>Purchase item</th><th>Purity</th><th>Released weight</th><th>Allocated cost</th></tr></thead><tbody>${lines.filter(line=>line.displayPoolId).flatMap(line=>line.sourceLines.map(source=>{const item=db.stock.find(item=>item.id===source.itemId)||{};return `<tr><td>${esc(line.displayPoolId)}</td><td>${esc(source.itemId)}</td><td>${esc(source.assay||item.karat||'')}</td><td>${fmtWeight(source.weight)}</td><td>${fmtMoneyExact(source.costPortion??source.cost)}</td></tr>`;})).join('')}</tbody></table></div></details>`:''}
     ${record.remarks?`<p class="move-confirmation-note"><strong>Notes</strong><span>${esc(record.remarks)}</span></p>`:''}
     <div class="form-actions"><button class="btn secondary" onclick="closeLiquidationDetails()">Close</button></div>
   </div>`;
@@ -4553,26 +4557,19 @@ async function saveLiquidationEdit(){
   if(!saved){ db=beforeState; render(); toast('Liquidation was not updated. Refresh and try again.'); return; }
   closeAdminEditModal(); render(); toast('Liquidation updated');
 }
+let liquidationReversalBusy=false;
 async function deleteLiquidationRecord(){
-  if(!adminEditGuard()) return;
-  const record=db.liquidations.find(l=>l.id===editingLiquidationId); if(!record) return;
-  const items=(record.lines||[]).map(line=>({line,item:db.stock.find(s=>s.id===line.itemId)}));
-  if(items.some(entry=>!entry.item)){ toast('Cannot reverse this liquidation because an inventory item is missing'); return; }
-  if(items.some(entry=>entry.item.status==='Sold'||db.retailSales.some(sale=>sale.itemId===entry.item.id))){ toast('Delete the later retail sale before reversing this liquidation'); return; }
-  if(items.some(entry=>db.refiningBatches.some(batch=>(batch.itemIds||[]).includes(entry.item.id)))){ toast('Delete the later refining batch before reversing this liquidation'); return; }
-  if(items.some(({line,item})=>Number(item.currentWeight)+Number(line.weight||0)>Number(item.netWeight)+Number(item.inventoryWeightAdjustment||0)+0.005)){ toast('Inventory weight has changed and this liquidation cannot be reversed safely'); return; }
-  if(!await confirmDeletion('Delete liquidation?',`Remove this liquidation and restore its released stock to inventory.`,[
-    {label:'Buyer',value:record.buyer},{label:'Date',value:fmtDate(record.date)},
-    {label:'Weight restored',value:fmtWeight(record.releasedWeight)},{label:'Proceeds removed',value:fmtMoney(record.proceeds)}
-  ])) return;
-  items.forEach(({line,item})=>{
-    item.currentWeight=roundWeight(Number(item.currentWeight)+Number(line.weight||0));
-    item.cost=roundMoney(Number(item.cost)+Number(line.costPortion||0));
-    if(item.currentWeight>0&&item.status==='Liquidated') item.status=line.previousStatus==='For Selling'?'Available':line.previousStatus|| (item.itemType==='Scrap'?'For Refining':'Available');
-  });
-  syncPoolsForLiquidationLines(record.lines,record.poolId);
-  db.liquidations=db.liquidations.filter(l=>l.id!==record.id);
-  closeAdminEditModal(); await saveDB(); render(); toast('Liquidation deleted and inventory restored');
+  if(!adminEditGuard()||liquidationReversalBusy)return;
+  const record=db.liquidations.find(item=>item.id===editingLiquidationId);if(!record)return;
+  if(!await confirmDeletion('Reverse liquidation?','Restore the released stock to its original pool as one consolidated inventory record. Remove this sale from active financial totals and preserve its reversal audit.',[{label:'Buyer',value:record.buyer},{label:'Weight restored',value:fmtWeight(record.releasedWeight)},{label:'Sale reversed',value:fmtMoney(record.proceeds)}]))return;
+  const reason=prompt('Reason for liquidation reversal:');if(!reason?.trim())return;
+  liquidationReversalBusy=true;
+  try{
+    const response=await fetch('/api/liquidation-reversal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:record.id,revision:db._revision,reason:reason.trim()})});
+    const result=await response.json();if(!response.ok)throw new Error(result.error||'Reversal was not saved');
+    for(const [key,records] of [['stock',result.stock],['inventoryPools',result.pools]]){const patches=new Map(records.map(item=>[item.id,item]));db[key]=db[key].map(item=>patches.get(item.id)||item);}
+    db.liquidations=db.liquidations.filter(item=>item.id!==result.id);db._reversedLiquidationIds=[...new Set([...(db._reversedLiquidationIds||[]),result.id])];db._revision=result.revision;closeAdminEditModal();render();toast('Liquidation reversed; pooled inventory restored');
+  }catch(error){toast(error.message||'Could not reverse liquidation');}finally{liquidationReversalBusy=false;}
 }
 
 /* ============================= REFINING ============================= */

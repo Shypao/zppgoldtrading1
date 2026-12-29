@@ -38,6 +38,7 @@ interface LedgerState {
   pricingHistory: LedgerRecord[];
   pricing: PricingSettings | null;
   _revision?: number;
+  _reversedLiquidationIds?: string[];
 }
 interface CashflowDaySetting {
   balanceBase: number;
@@ -345,8 +346,11 @@ async function sessionUser(request: IncomingMessage): Promise<AuthUser | null> {
 }
 
 async function publicStateFor(user: AuthUser): Promise<LedgerState> {
-  const state = await loadState();
-  if (user.role === 'admin') return state;
+  const [state,reversed]=await Promise.all([
+    loadState(),
+    user.role==='admin'?dbAll<{key:string}>("SELECT key FROM settings WHERE key GLOB 'liquidation_reversal:*'"):Promise.resolve([])
+  ]);
+  if(user.role==='admin')return {...state,_reversedLiquidationIds:reversed.map(row=>row.key.slice('liquidation_reversal:'.length))};
   return { ...state, liquidationBatches: [], liquidations: [], refiningBatches: [], retailSales: [], pricingHistory: [] };
 }
 
@@ -521,6 +525,7 @@ async function persistCashflowSettings(settings: CashflowSettings): Promise<void
 }
 
 interface PurchaseCancellation {
+  poolSnapshots?: LedgerRecord[];
   id: string; transactionId: string; purchaseDate: string; cashflowDate: string;
   cashReturned: number; payout: number; items: LedgerRecord[]; reason: string;
   createdAt: string; createdBy: string;
@@ -540,6 +545,69 @@ async function loadCashflowState(): Promise<LedgerState> {
   const state=await loadState();
   return {...state,stock:cashflowRecordsWithCancellations(state.stock,await loadPurchaseCancellations())};
 }
+export function prepareLiquidationReversal(state:LedgerState,id:string,reason:string,user:AuthUser){
+  if(user.role!=='admin')throw new Error('Administrator access required');
+  if(!reason.trim()||reason.length>500)throw new Error('Enter a reversal reason (up to 500 characters)');
+  const record=state.liquidations.find(item=>item.id===id);
+  if(!record)throw new Error('Liquidation was already reversed or no longer exists');
+  const next=structuredClone(state),stock=new Map(next.stock.map(item=>[item.id,item]));
+  const lines=Array.isArray(record.lines)?record.lines as LedgerRecord[]:[];
+  if(!lines.length)throw new Error('Liquidation has no inventory allocations');
+  if(!Number.isFinite(Number(record.cost))||!Number.isFinite(Number(record.releasedWeight))||Math.abs(lines.reduce((sum,line)=>sum+Number(line.costPortion??line.cost),0)-Number(record.cost))>.02||Math.abs(lines.reduce((sum,line)=>sum+Number(line.weight),0)-Number(record.releasedWeight))>.02)throw new Error('Liquidation totals do not reconcile with inventory allocations');
+  const ids=new Set(lines.map(line=>String(line.itemId))),poolIds=new Set<string>();
+  const linkedPools=state.inventoryPools.filter(pool=>(pool.itemIds as string[]||[]).some(id=>ids.has(id)));
+  const dependencies=new Set([...ids,...linkedPools.flatMap(pool=>pool.itemIds as string[])]);
+  if(state.stock.some(item=>dependencies.has(String(item.inventorySplitFromId)))||state.retailSales.some(item=>dependencies.has(String(item.itemId)))||state.refiningBatches.some(item=>(item.itemIds as string[]||[]).some(id=>dependencies.has(id)))||state.liquidationBatches.some(item=>(item.lines as LedgerRecord[]||[]).some(line=>dependencies.has(String(line.itemId)))))throw new Error('Reverse downstream sales, splits, refining or liquidation allocations first');
+  for(const line of lines){
+    const item=stock.get(String(line.itemId)),weight=Number(line.weight),cost=Number(line.costPortion??line.cost);
+    if(!item||!Number.isFinite(Number(item.currentWeight))||Number(item.currentWeight)<0||!Number.isFinite(Number(item.cost))||Number(item.cost)<0||!Number.isFinite(weight)||weight<=0||!Number.isFinite(cost)||cost<0)throw new Error('Invalid liquidation inventory allocation');
+    const poolId=String(line.sourcePoolId||record.poolId||item.inventoryPoolId||line.originalSourcePoolId||record.originalPoolId||'');
+    if(poolId){const pool=next.inventoryPools.find(pool=>pool.id===poolId);if(!pool||item.inventoryPoolId!==poolId||!(pool.itemIds as string[]||[]).includes(item.id))throw new Error('Undo later pool changes before reversing this liquidation');poolIds.add(poolId);}
+    else if(!line.pooledAllocation&&(item.status!=='Liquidated'||Number(item.currentWeight)!==0))throw new Error('Inventory has changed since liquidation');
+    const restored=Math.round((Number(item.currentWeight)+weight)*100)/100;
+    if(restored>Number(item.netWeight)+Number(item.inventoryWeightAdjustment||0)+.005)throw new Error('Restored weight exceeds the original inventory balance');
+    if(!Number.isFinite(restored))throw new Error('Invalid restored inventory balance');
+    item.currentWeight=restored;item.cost=Math.round((Number(item.cost)+(!poolId&&!line.pooledAllocation&&line.costBasisOverridden&&line.originalCost!==null&&line.originalCost!==undefined?Number(line.originalCost):cost))*100)/100;
+    if(!Number.isFinite(Number(item.cost))||Number(item.cost)<0)throw new Error('Invalid restored acquisition cost');
+    if(item.status==='Liquidated')item.status=line.previousStatus==='For Selling'?'Available':line.previousStatus||'Available';
+  }
+  for(const poolId of poolIds){
+    const pool=next.inventoryPools.find(pool=>pool.id===poolId)!;
+    const items=(pool.itemIds as string[]).map(id=>stock.get(id)!);
+    pool.remainingWeight=Math.round(items.reduce((sum,item)=>sum+Number(item.currentWeight),0)*100)/100;
+    // Restore component acquisition shares once a whole pool is back. Sale
+    // cost overrides never replace the original pool acquisition basis.
+    const originals=pool.originalItems as LedgerRecord[]||[];
+    const originalTotal=originals.reduce((sum,item)=>sum+Number(item.originalCost||0),0);
+    const completeOriginals=items.every(item=>originals.some(original=>original.itemId===item.id))&&Math.abs(originalTotal-Number(pool.originalCost))<.01;
+    const hasCostOverride=lines.some(line=>items.some(item=>item.id===line.itemId)&&line.costBasisOverridden);
+    const restoredCost=items.reduce((sum,item)=>sum+Number(item.cost),0);
+    if(Math.abs(Number(pool.remainingWeight)-Number(pool.originalWeight)-Number(pool.weightAdjustment||0))<.005&&(hasCostOverride||(completeOriginals&&Math.abs(restoredCost-Number(pool.originalCost))<.01))){
+      let assigned=0;
+      items.forEach((item,index)=>{
+        const saved=originals.find(original=>original.itemId===item.id);
+        const amount=completeOriginals&&saved?Number(saved.originalCost):Number(pool.originalCost)*Number(item.currentWeight)/Number(pool.remainingWeight);
+        item.cost=index===items.length-1?Math.round((Number(pool.originalCost)-assigned)*100)/100:Math.round(amount*100)/100;assigned+=Number(item.cost);
+      });
+    }
+    pool.remainingCost=Math.round(items.reduce((sum,item)=>sum+Number(item.cost),0)*100)/100;
+    pool.status=Number(pool.remainingWeight)<=0?'FULLY LIQUIDATED':pool.onHold?'ON HOLD':Number(pool.remainingWeight)<Number(pool.originalWeight)+Number(pool.weightAdjustment||0)-.005?'PARTIALLY LIQUIDATED':'ACTIVE';
+  }
+  next.liquidations=next.liquidations.filter(item=>item.id!==id);next._revision=Number(state._revision)+1;validateLedgerIntegrity(next);
+  return {state:next,audit:{id,record:structuredClone(record),reason:reason.trim(),createdAt:new Date().toISOString(),createdBy:user.displayName},stock:next.stock.filter(item=>ids.has(item.id)||poolIds.has(String(item.inventoryPoolId))),pools:next.inventoryPools.filter(pool=>poolIds.has(pool.id))};
+}
+
+export function liquidationReversalStatements(state:LedgerState,prepared:ReturnType<typeof prepareLiquidationReversal>):SqlStatement[]{
+  return [
+        {sql:"INSERT INTO settings(key,value) SELECT 'liquidation_reversal_guard',NULL WHERE COALESCE(CAST((SELECT value FROM settings WHERE key='ledger_revision') AS INTEGER),0)!=?",args:[Number(state._revision)]},
+        {sql:'INSERT INTO settings(key,value) VALUES (?,?)',args:[`liquidation_reversal:${prepared.audit.id}`,JSON.stringify(prepared.audit)]},
+        ...prepared.stock.map(item=>({sql:'UPDATE inventory SET data=? WHERE id=?',args:[JSON.stringify(item),item.id]})),
+        ...prepared.pools.map(pool=>({sql:'UPDATE inventory_pools SET data=? WHERE id=?',args:[JSON.stringify(pool),pool.id]})),
+        {sql:'DELETE FROM liquidations WHERE id=?',args:[prepared.audit.id]},
+        {sql:"UPDATE settings SET value=? WHERE key='ledger_revision'",args:[String(prepared.state._revision)]}
+      ];
+}
+
 export function preparePurchaseCancellation(
   state: LedgerState, settings: CashflowSettings, transactionId: string, purchaseDate: string,
   reason: string, user: AuthUser, now = new Date(), priorCancellations: PurchaseCancellation[] = []
@@ -550,8 +618,24 @@ export function preparePurchaseCancellation(
   const items=state.stock.filter(item=>String(item.batchId??item.id)===transactionId&&cashflowRecordDateKey(item)===purchaseDate&&!item.sourceRefiningBatchId&&!item.inventorySplitFromId);
   if(!items.length)throw new Error('This purchase was already cancelled or no longer exists');
   const ids=new Set(items.map(item=>item.id));
-  const linked=items.some(item=>item.inventoryPoolId||item.liquidationBatchId||item.refiningBatchId||!['Available','For Refining','On Hold'].includes(String(item.status))||Number(item.currentWeight)<=0)||
-    state.inventoryPools.some(pool=>(pool.itemIds as string[]||[]).some(id=>ids.has(id)))||
+  const working=structuredClone(state);
+  const affectedPools=state.inventoryPools.filter(pool=>(pool.itemIds as string[]||[]).some(id=>ids.has(id)));
+  for(const pool of affectedPools){
+    const poolIds=new Set(pool.itemIds as string[]);
+    if(items.some(item=>poolIds.has(item.id)&&item.inventoryPoolId!==pool.id)||[...state.liquidationBatches,...state.liquidations].some(record=>record.poolId===pool.id||(record.lines as LedgerRecord[]||[]).some(line=>line.sourcePoolId===pool.id||poolIds.has(String(line.itemId)))))throw new Error('Reverse linked liquidation before cancelling a pooled purchase');
+    const target=working.inventoryPools.find(item=>item.id===pool.id)!;
+    target.itemIds=(target.itemIds as string[]).filter(id=>!ids.has(id));
+    target.originalItems=(target.originalItems as LedgerRecord[]||[]).filter(item=>!ids.has(String(item.itemId)));
+    const remaining=working.stock.filter(item=>(target.itemIds as string[]).includes(item.id));
+    if(!remaining.length){working.inventoryPools=working.inventoryPools.filter(item=>item.id!==pool.id);continue;}
+    const total=(field:string)=>Math.round(remaining.reduce((sum,item)=>sum+Number(item[field]||0),0)*100)/100;
+    const originals=target.originalItems as LedgerRecord[];
+    const baseline=(field:string,fallback:string)=>Math.round(remaining.reduce((sum,item)=>sum+Number(originals.find(original=>original.itemId===item.id)?.[field]??item[fallback]??0),0)*100)/100;
+    const metals=new Set(remaining.map(item=>String(item.metal))),grades=new Set(remaining.map(item=>String(item.karat)));
+    target.metal=metals.size===1?[...metals][0]:'Mixed';target.karat=metals.size===1&&grades.size===1?[...grades][0]:'Mixed';
+    target.remainingWeight=total('currentWeight');target.remainingCost=total('cost');target.originalWeight=baseline('originalWeight','netWeight');target.originalCost=Math.max(baseline('originalCost','payout'),Number(target.remainingCost));target.weightAdjustment=Math.max(0,Number(target.remainingWeight)-Number(target.originalWeight));target.status=target.onHold?'ON HOLD':Number(target.remainingWeight)<Number(target.originalWeight)+Number(target.weightAdjustment)-.005?'PARTIALLY LIQUIDATED':'ACTIVE';
+  }
+  const linked=items.some(item=>item.liquidationBatchId||item.refiningBatchId||!['Available','For Refining','On Hold'].includes(String(item.status))||Number(item.currentWeight)<=0)||
     [...state.liquidationBatches,...state.liquidations].some(record=>(record.lines as LedgerRecord[]||[]).some(line=>ids.has(String(line.itemId))))||
     state.refiningBatches.some(record=>(record.itemIds as string[]||[]).some(id=>ids.has(id))||ids.has(String(record.outputItemId)))||
     state.retailSales.some(record=>ids.has(String(record.itemId)))||
@@ -561,8 +645,8 @@ export function preparePurchaseCancellation(
   if(items.some(item=>!Number.isFinite(Number(item.payout))||Number(item.payout)<0))throw new Error('Purchase has an invalid payout');
   const refund=round(items.filter(item=>String(item.paymentMethod).toLowerCase()==='cash').reduce((sum,item)=>sum+Number(item.payout),0));
   const date=manilaCashflowDateKey(now),createdAt=now.toISOString();
-  const cancellation:PurchaseCancellation={id:`purchase_cancel:${purchaseDate}:${transactionId}`,transactionId,purchaseDate,cashflowDate:date,cashReturned:refund,payout:round(items.reduce((sum,item)=>sum+Number(item.payout),0)),items:JSON.parse(JSON.stringify(items)),reason:reason.trim(),createdAt,createdBy:user.displayName};
-  const nextState=JSON.parse(JSON.stringify(state)) as LedgerState;
+  const cancellation:PurchaseCancellation={id:`purchase_cancel:${purchaseDate}:${transactionId}`,transactionId,purchaseDate,cashflowDate:date,cashReturned:refund,payout:round(items.reduce((sum,item)=>sum+Number(item.payout),0)),items:JSON.parse(JSON.stringify(items)),poolSnapshots:structuredClone(affectedPools),reason:reason.trim(),createdAt,createdBy:user.displayName};
+  const nextState=working;
   const nextSettings=JSON.parse(JSON.stringify(settings)) as CashflowSettings;
   const effectiveRecords=cashflowRecordsWithCancellations(state.stock,priorCancellations);
   let setting=nextSettings.days[date];
@@ -591,6 +675,8 @@ export function purchaseCancellationStatements(state:LedgerState, prepared:Retur
     {sql:"INSERT INTO settings (key,value) SELECT 'cashflow_write_guard', NULL WHERE COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='ledger_revision'),0) != ? OR COALESCE((SELECT value FROM settings WHERE key='cashflow'),'') != ?",args:[expected,cashflowValue]},
     {sql:'INSERT INTO settings (key,value) VALUES (?,?)',args:[prepared.cancellation.id,JSON.stringify(prepared.cancellation)]},
     ...prepared.cancellation.items.map(item=>({sql:'DELETE FROM inventory WHERE id = ?',args:[item.id]})),
+    ...prepared.state.inventoryPools.filter(pool=>!isDeepStrictEqual(pool,state.inventoryPools.find(old=>old.id===pool.id))).map(pool=>({sql:'UPDATE inventory_pools SET data=? WHERE id=?',args:[JSON.stringify(pool),pool.id]})),
+    ...state.inventoryPools.filter(pool=>!prepared.state.inventoryPools.some(next=>next.id===pool.id)).map(pool=>({sql:'DELETE FROM inventory_pools WHERE id=?',args:[pool.id]})),
     {sql:"UPDATE settings SET value=json_set(value,'$.cancelled',1) WHERE key=?",args:[`purchase_receipt:${prepared.cancellation.transactionId}`]},
     {sql:"INSERT INTO settings (key,value) VALUES ('cashflow',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",args:[JSON.stringify({days:prepared.settings.days})]},
     {sql:"UPDATE settings SET value = ? WHERE key='ledger_revision'",args:[String(prepared.state._revision)]}
@@ -1276,11 +1362,15 @@ async function createPurchase(body: Record<string, any>, user: AuthUser): Promis
 async function saveState(state: LedgerState): Promise<void> {
   removeInventoryLocationFields(state.stock);
   validateLedgerIntegrity(state);
-  const storedRows=await readLedgerRows();
+  const [storedRows,archived]=await Promise.all([
+    readLedgerRows(),dbAll<{key:string}>("SELECT key FROM settings WHERE key GLOB 'liquidation_reversal:*'")
+  ]);
   const currentRevision=Number(storedRows.find(row=>row.store==='settings'&&row.id==='ledger_revision')?.data??0);
   if (!Number.isInteger(state._revision) || state._revision !== currentRevision) {
     throw new LedgerRevisionConflict('The ledger changed in another session. Refresh and try again.');
   }
+  if(archived.some(row=>state.liquidations.some(record=>record.id===row.key.slice('liquidation_reversal:'.length))))throw new LedgerRevisionConflict('A reversed liquidation cannot be restored or its ID reused. Refresh and try again.');
+  if(storedRows.some(row=>row.store==='liquidations'&&!state.liquidations.some(record=>record.id===row.id)))throw new LedgerRevisionConflict('Use Reverse liquidation to restore inventory and preserve its audit trail.');
   const nextRevision=currentRevision+1;
   const currentPricingRow=storedRows.find(row=>row.store==='settings'&&row.id==='pricing');
   if (state.pricing) state.pricing = isolatedPricingUpdate(currentPricingRow ? JSON.parse(currentPricingRow.data) : null, state.pricing, 'internal');
@@ -1455,6 +1545,15 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       if (!validDateKey(date)) return sendJson(response, 400, { error: 'Invalid cashflow date' });
       return sendJson(response, 200, await cashflowSnapshot(date));
     }
+    if(request.method==='POST'&&url.pathname==='/api/liquidation-reversal'){
+      if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
+      const body=await readJsonBody(request) as Record<string,unknown>,state=await loadState();
+      if(body.revision!==state._revision)return sendJson(response,409,{error:'The ledger changed. Refresh before reversing.'});
+      let prepared:ReturnType<typeof prepareLiquidationReversal>;
+      try{prepared=prepareLiquidationReversal(state,String(body.id||''),String(body.reason||''),user!);}catch(error){return sendJson(response,400,{error:error instanceof Error?error.message:'Cannot reverse liquidation'});}
+      try{await dbBatch(liquidationReversalStatements(state,prepared));}catch{return sendJson(response,409,{error:'Liquidation already reversed or ledger changed. Refresh before retrying.'});}
+      return sendJson(response,200,{ok:true,revision:prepared.state._revision,stock:prepared.stock,pools:prepared.pools,id:prepared.audit.id});
+    }
     if(request.method==='POST'&&url.pathname==='/api/cashflow/cancel-purchase'){
       if(user!.role!=='admin')return sendJson(response,403,{error:'Administrator access required'});
       const body=await readJsonBody(request) as Record<string,unknown>;
@@ -1467,7 +1566,7 @@ export async function requestHandler(request: IncomingMessage, response: ServerR
       try{validateLedgerIntegrity(prepared.state);}catch(error){return sendJson(response,400,{error:error instanceof Error?error.message:'Linked inventory prevents cancellation'});}
       try{await dbBatch(purchaseCancellationStatements(state,prepared,settings._storedValue??''));}
       catch{return sendJson(response,409,{error:'The ledger or cashflow changed, or this purchase was already reverted. Refresh before trying again.'});}
-      if(body.compact===true)return sendJson(response,200,{ok:true,revision:prepared.state._revision,removedItemIds:prepared.cancellation.items.map(item=>item.id),cashReturned:prepared.cancellation.cashReturned});
+      if(body.compact===true)return sendJson(response,200,{ok:true,revision:prepared.state._revision,removedItemIds:prepared.cancellation.items.map(item=>item.id),inventoryPools:prepared.state.inventoryPools,cashReturned:prepared.cancellation.cashReturned});
       return sendJson(response,200,{ok:true,state:await publicStateFor(user!),cashReturned:prepared.cancellation.cashReturned});
     }
     if (request.method === 'PUT' && url.pathname === '/api/cashflow') {

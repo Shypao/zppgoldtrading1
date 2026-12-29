@@ -48,13 +48,13 @@ test('liquidation rendering shares one stock lookup across batches and pending p
   assert.equal(stockMapCalls, 1);
   assert.equal((html.match(/class="block liquidation-batch-card /g) || []).length, 10);
   assert.equal((html.match(/class="liquidation-pending-payment"/g) || []).length, 10);
-  assert.match(html, /Items in transit<\/small><strong>40<\/strong>/);
+  assert.match(html, /Items in transit<\/small><strong>20<\/strong>/);
   assert.match(html, /Total weight<\/small><strong>200\.00 g<\/strong>/);
   assert.match(html, /Total carrying cost<\/small><strong>PHP 20,000<\/strong>/);
   assert.match(html, /Gold total · 10\.00 g/);
   assert.match(html, /24K · 3\.00 g/);
   assert.match(html, /18K · 7\.00 g/);
-  assert.equal((html.match(/<span>Items<\/span><strong>2<\/strong>/g) || []).length, 10);
+  assert.equal((html.match(/<span>Items<\/span><strong>1<\/strong>/g) || []).length, 10);
 });
 
 test('a new liquidation render recalculates changed allocation weights', async () => {

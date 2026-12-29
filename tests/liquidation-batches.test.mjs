@@ -79,6 +79,7 @@ async function loadInventoryApi() {
       } finally { saveDB = originalSave; render = originalRender; toast = originalToast; }
     },
     liquidationDisplayLines,
+    nextSequenceId,
     liquidationItemCount,
     liquidationBatchWeightOptions,
     openItemBreakdown(batchId, metal = '', grade = '') {
@@ -1865,9 +1866,10 @@ test('liquidation grouping keeps separate pools, purities, and individual invent
   ] };
   state.liquidationBatches = [record];
   api.setState(state);
-  assert.equal(api.liquidationItemCount(record), 4);
+  assert.equal(api.liquidationItemCount(record), 3);
   const rows = api.liquidationDisplayLines(record);
-  assert.equal(rows[0].weight, 5);
+  assert.equal(rows[0].weight, 6);
+  assert.equal(rows[0].displayItem.karat, 'Mixed');
   assert.equal(rows.reduce((sum, row) => sum + row.cost, 0), 8000);
   const modal = api.openItemBreakdown(record.id);
   assert.equal((modal.match(/<tr><td><strong>/g) || []).length, 4);
@@ -2436,4 +2438,13 @@ test('returning an entire liquidation pool preserves its identity and one visibl
   assert.doesNotMatch(html,/data-inventory-move-id=/);
   const selected=api.applyInventorySelection([{kind:'pool',id:'POOL-UNIT',checked:true}]);
   assert.equal(selected.controls.inventory_split_pool.disabled,false);
+});
+
+
+test('reversed liquidation IDs remain reserved after refresh and pool components are inspectable',async()=>{
+  const api=await loadInventoryApi(),state=customPoolFixture('Gold','24K');
+  state._reversedLiquidationIds=['L-0009'];api.setState(state);
+  assert.equal(api.nextSequenceId('L',[{id:'L-0001'}]),'L-0010');
+  const details=api.openPoolEdit('POOL-CUSTOM');assert.match(details,/Original component items/);assert.match(details,/custom-a/);assert.match(details,/custom-b/);
+  const html=api.renderInventory();assert.equal((html.match(/data-inventory-pool-id="POOL-CUSTOM"/g)||[]).length,1);assert.doesNotMatch(html,/data-inventory-move-id="custom-[ab]"/);
 });
