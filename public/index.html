@@ -34,6 +34,8 @@
     font-family:'Inter',sans-serif;
     -webkit-font-smoothing:antialiased;
   }
+  .transaction-dialog-error[hidden],.transaction-dialog-refresh[hidden]{display:none!important;}
+  .transaction-dialog-error{color:var(--rust);font-weight:600;line-height:1.5;padding:10px 12px;border-left:3px solid var(--rust);background:var(--paper-2);}
   .is-hidden{display:none!important;}
   .login-screen{
     min-height:100vh;
@@ -640,7 +642,7 @@
     padding:12px 18px;font-size:13px;
     border-left:3px solid var(--brass-bright);
     box-shadow:0 4px 18px rgba(0,0,0,.25);
-    z-index:999;
+    z-index:2000;
     max-width:320px;
     animation:toastin .2s ease-out;
   }
@@ -1190,6 +1192,6 @@
   </main>
 </div>
 
-<script src="./app.js?v=pool-reversal-integrity-v1"></script>
+<script src="./app.js?v=transaction-dialog-feedback-v1"></script>
 </body>
 </html>

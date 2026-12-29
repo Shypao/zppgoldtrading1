@@ -156,7 +156,9 @@ async function loadFromLedgerDB() {
     ensureShape();
     return true;
 }
+let lastLedgerSaveError = '';
 async function saveDB() {
+    lastLedgerSaveError = '';
     try {
         ensureShape();
         if (location.protocol === 'http:' || location.protocol === 'https:') {
@@ -194,8 +196,9 @@ async function saveDB() {
         return true;
     }
     catch (e) {
+        lastLedgerSaveError = e?.message || 'Could not save. Check the connection and refresh before retrying.';
         console.error('Save failed', e);
-        toast('Could not save — changes may not persist');
+        toast(lastLedgerSaveError);
         return false;
     }
 }
@@ -1677,6 +1680,70 @@ function confirmDeletion(title, message, details = []) {
         requestAnimationFrame(() => modal.querySelector('.btn.secondary')?.focus());
     });
 }
+// Keep validation visible above stacked dialogs, with no automatic financial replay.
+function transactionDialogFeedback(kind, message = '', offerRefresh = false) {
+    const error = document.getElementById(`${kind}_error`), refresh = document.getElementById(`${kind}_refresh`);
+    if (error) {
+        error.textContent = message;
+        error.hidden = !message;
+    }
+    if (refresh)
+        refresh.hidden = !offerRefresh;
+    if (message && !error)
+        toast(message);
+}
+async function refreshTransactionDialog(kind) {
+    if (!adminEditGuard() || cashflowPurchaseCancellationBusy || liquidationRecordingBusy)
+        return;
+    const pending = pendingCashflowPurchaseCancellation ? { ...pendingCashflowPurchaseCancellation } : null;
+    const modal = document.getElementById('complete_liquidation_batch_modal'), batchId = modal?.dataset?.batchId;
+    const reason = val('cashflow_purchase_cancel_reason');
+    const draft = { date: val('complete_batch_date'), total: val('complete_batch_total'), payment: val('complete_batch_payment'), notes: val('complete_batch_notes') };
+    const button = document.getElementById(`${kind}_refresh`);
+    if (button)
+        button.disabled = true;
+    try {
+        const response = await fetch('/api/state', { cache: 'no-store' }), state = await response.json();
+        if (!response.ok)
+            throw new Error(state.error || 'Could not refresh the ledger');
+        if (!Number.isInteger(state._revision) || !Array.isArray(state.stock) || !Array.isArray(state.liquidationBatches))
+            throw new Error('Could not confirm the latest ledger');
+        db = state;
+        ensureShape();
+        render();
+        if (kind === 'purchase_cancel' && pending) {
+            const records = db.stock.filter(item => isPurchaseRecord(item) && String(item.batchId || item.id) === pending.transactionId);
+            if (!records.length)
+                throw new Error('This purchase was already reversed or is no longer available. Close this dialog and check Purchase history.');
+            openPurchaseHistoryReversal(pending.transactionId);
+            const field = document.getElementById('cashflow_purchase_cancel_reason');
+            if (field)
+                field.value = reason;
+            transactionDialogFeedback(kind, 'Ledger refreshed. Review this receipt and press Confirm again.');
+        }
+        else if (kind === 'liquidation_complete' && batchId) {
+            if (!db.liquidationBatches.some(batch => batch.id === batchId))
+                throw new Error('This batch was already recorded or changed. Close this dialog and check Liquidation history.');
+            closeCompleteLiquidationBatch();
+            openCompleteLiquidationBatch(batchId);
+            for (const [id, value] of [['complete_batch_date', draft.date], ['complete_batch_total', draft.total], ['complete_batch_payment', draft.payment], ['complete_batch_notes', draft.notes]]) {
+                const field = document.getElementById(id);
+                if (field)
+                    field.value = value;
+            }
+            const batch = db.liquidationBatches.find(batch => batch.id === batchId);
+            updateCompleteLiquidationProfit(batch.lines.reduce((sum, line) => sum + Number(line.cost || 0), 0));
+            transactionDialogFeedback(kind, 'Ledger refreshed. Review the latest batch weight and cost before recording.');
+        }
+    }
+    catch (error) {
+        transactionDialogFeedback(kind, error.message || 'Refresh failed. Check the connection.', true);
+    }
+    finally {
+        if (button)
+            button.disabled = false;
+    }
+}
 /* ============================= CUSTOMERS ============================= */
 let custSearch = '', custOpen = null;
 let customerSalesMonth = todayStr().slice(0, 7), customerSalesYear = todayStr().slice(0, 4), customerSalesRankBy = 'monthly', customerSalesLeaderboardMinimized = false;
@@ -2025,7 +2092,7 @@ function openPurchaseCancellation(transaction, date, source) {
     const modal = document.createElement('div');
     modal.id = 'cashflow_purchase_cancel_modal';
     modal.className = 'modal-backdrop';
-    modal.innerHTML = `<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate || pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Only this receipt is cancelled. Unused pool components are detached without cancelling other purchases. Reverse linked liquidation, refining, or splits first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><div class="form-actions"><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
+    modal.innerHTML = `<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate || pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Only this receipt is cancelled. Unused pool components are detached without cancelling other purchases. Reverse linked liquidation, refining, or splits first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><p id="purchase_cancel_error" class="form-note transaction-dialog-error" role="alert" hidden></p><div class="form-actions"><button id="purchase_cancel_refresh" class="btn secondary transaction-dialog-refresh" type="button" onclick="refreshTransactionDialog('purchase_cancel')" hidden>Refresh ledger</button><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
     modal.addEventListener('click', event => { if (event.target === modal)
         closeCashflowPurchaseCancellation(); });
     document.body.appendChild(modal);
@@ -2035,8 +2102,10 @@ async function submitCashflowPurchaseCancellation() {
     if (!adminEditGuard() || cashflowPurchaseCancellationBusy || !pendingCashflowPurchaseCancellation)
         return;
     const pending = { ...pendingCashflowPurchaseCancellation }, reason = val('cashflow_purchase_cancel_reason').trim();
+    transactionDialogFeedback('purchase_cancel');
     if (!reason) {
-        toast('Enter a reason for cancelling this purchase');
+        transactionDialogFeedback('purchase_cancel', 'Enter a reason for cancelling this purchase');
+        document.getElementById('cashflow_purchase_cancel_reason')?.focus?.();
         return;
     }
     cashflowPurchaseCancellationBusy = true;
@@ -2049,7 +2118,9 @@ async function submitCashflowPurchaseCancellation() {
         const response = await fetch('/api/cashflow/cancel-purchase', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...pending, reason }) });
         const result = await response.json().catch(() => null);
         if (!response.ok)
-            throw new Error(result?.error || 'Purchase was not reverted');
+            throw new Error(result?.error || `Purchase reversal failed (HTTP ${response.status}). Refresh the ledger before retrying.`);
+        if (!result)
+            throw new Error('The server did not confirm the reversal. Refresh the ledger before retrying.');
         if (result.state)
             db = result.state;
         else {
@@ -2077,7 +2148,7 @@ async function submitCashflowPurchaseCancellation() {
         toast(`Purchase reverted; ${fmtMoney(result.cashReturned)} cash returned`);
     }
     catch (error) {
-        toast(error.message || 'Purchase was not reverted');
+        transactionDialogFeedback('purchase_cancel', error.message || 'Purchase was not reverted', true);
     }
     finally {
         cashflowPurchaseCancellationBusy = false;
@@ -6103,7 +6174,7 @@ async function returnLiquidationBatch(id) {
     const beforeState = JSON.parse(JSON.stringify(db));
     const linked = (batch.lines || []).map(line => ({ line, item: db.stock.find(stock => stock.id === line.itemId) }));
     if (linked.some(({ line, item }) => !item || (line.pooledAllocation ? Number(item.currentWeight) + Number(line.weight) > Number(item.netWeight) + Number(item.inventoryWeightAdjustment || 0) + 0.005 : item.status !== 'For Liquidation' || item.liquidationBatchId !== batch.id))) {
-        toast('One or more batch items changed. Refresh and try again.');
+        transactionDialogFeedback('liquidation_complete', 'One or more batch items changed. Refresh the ledger and review the latest batch.', true);
         return;
     }
     for (const { line, item } of linked) {
@@ -6152,10 +6223,12 @@ function openCompleteLiquidationBatch(id) {
     if (!batch || !adminEditGuard())
         return;
     const weight = (batch.lines || []).reduce((sum, line) => sum + Number(line.weight || 0), 0), cost = (batch.lines || []).reduce((sum, line) => sum + Number(line.cost || 0), 0);
+    closeCompleteLiquidationBatch();
     const modal = document.createElement('div');
     modal.id = 'complete_liquidation_batch_modal';
+    modal.dataset.batchId = id;
     modal.className = 'modal-backdrop';
-    modal.innerHTML = `<div class="summary-modal" role="dialog" aria-modal="true" aria-labelledby="complete_liquidation_batch_title"><div class="summary-modal-head"><div><div class="eyebrow">${esc(batch.id)} · ${esc(batch.buyer)}</div><h2 id="complete_liquidation_batch_title">Record ${esc(batch.name)} sale</h2></div><button class="modal-close" onclick="closeCompleteLiquidationBatch()" aria-label="Close">×</button></div><div class="move-confirmation-summary" style="margin-top:16px;"><div><span>Items</span><strong>${liquidationItemCount(batch)}</strong></div><div><span>Total weight</span><strong>${fmtWeight(weight)}</strong></div><div><span>Carrying cost</span><strong>${fmtMoney(cost)}</strong></div><div><span>Assigned buyer</span><strong>${esc(batch.buyer)}</strong></div></div><div class="form-grid"><div class="field"><label>Sale date</label><input id="complete_batch_date" type="date" value="${todayStr()}"></div><div class="field"><label>Payment status</label><select id="complete_batch_payment"><option>Pending</option><option>Partially Paid</option><option>Paid</option></select></div><div class="field"><label>Total sold (PHP)</label><input id="complete_batch_total" inputmode="decimal" value="" oninput="formatMoneyEntry(this);updateCompleteLiquidationProfit(${cost})"></div><div class="field"><label>Final notes</label><input id="complete_batch_notes" value="${esc(batch.notes || '')}"></div></div><div class="move-confirmation-summary"><div><span>Total cost</span><strong>${fmtMoney(cost)}</strong></div><div><span>Profit or loss</span><strong id="complete_batch_profit">Enter total sold</strong></div><div><span>Profit margin</span><strong id="complete_batch_profit_margin">—</strong></div></div><div class="form-actions"><button class="btn secondary" onclick="closeCompleteLiquidationBatch()">Cancel</button><button class="btn" onclick="submitLiquidationBatch('${batch.id}')">Record liquidation</button></div></div>`;
+    modal.innerHTML = `<div class="summary-modal" role="dialog" aria-modal="true" aria-labelledby="complete_liquidation_batch_title"><div class="summary-modal-head"><div><div class="eyebrow">${esc(batch.id)} · ${esc(batch.buyer)}</div><h2 id="complete_liquidation_batch_title">Record ${esc(batch.name)} sale</h2></div><button class="modal-close" onclick="closeCompleteLiquidationBatch()" aria-label="Close">×</button></div><div class="move-confirmation-summary" style="margin-top:16px;"><div><span>Items</span><strong>${liquidationItemCount(batch)}</strong></div><div><span>Total weight</span><strong>${fmtWeight(weight)}</strong></div><div><span>Carrying cost</span><strong>${fmtMoney(cost)}</strong></div><div><span>Assigned buyer</span><strong>${esc(batch.buyer)}</strong></div></div><div class="form-grid"><div class="field"><label>Sale date</label><input id="complete_batch_date" type="date" value="${todayStr()}"></div><div class="field"><label>Payment status</label><select id="complete_batch_payment"><option>Pending</option><option>Partially Paid</option><option>Paid</option></select></div><div class="field"><label>Total sold (PHP)</label><input id="complete_batch_total" inputmode="decimal" value="" oninput="formatMoneyEntry(this);updateCompleteLiquidationProfit(${cost})"></div><div class="field"><label>Final notes</label><input id="complete_batch_notes" value="${esc(batch.notes || '')}"></div></div><div class="move-confirmation-summary"><div><span>Total cost</span><strong>${fmtMoney(cost)}</strong></div><div><span>Profit or loss</span><strong id="complete_batch_profit">Enter total sold</strong></div><div><span>Profit margin</span><strong id="complete_batch_profit_margin">—</strong></div></div><p id="liquidation_complete_error" class="form-note transaction-dialog-error" role="alert" hidden></p><div class="form-actions"><button id="liquidation_complete_refresh" class="btn secondary transaction-dialog-refresh" type="button" onclick="refreshTransactionDialog('liquidation_complete')" hidden>Refresh ledger</button><button type="button" class="btn secondary" onclick="closeCompleteLiquidationBatch()">Cancel</button><button id="complete_batch_submit" type="button" class="btn" onclick="submitLiquidationBatch('${batch.id}')">Record liquidation</button></div></div>`;
     modal.addEventListener('click', event => { if (event.target === modal)
         closeCompleteLiquidationBatch(); });
     document.body.appendChild(modal);
@@ -6195,17 +6268,23 @@ function openLiquidationDetails(id) {
         closeLiquidationDetails(); });
     document.body.appendChild(modal);
 }
+let liquidationRecordingBusy = false;
 async function submitLiquidationBatch(batchId) {
+    if (!adminEditGuard() || liquidationRecordingBusy)
+        return;
+    transactionDialogFeedback('liquidation_complete');
     const batch = db.liquidationBatches.find(record => record.id === batchId);
     if (!batch)
         return;
     const date = val('complete_batch_date'), totalSold = parseMoneyEntry(val('complete_batch_total'));
     if (!date) {
-        toast('Enter the sale date');
+        transactionDialogFeedback('liquidation_complete', 'Enter the sale date');
+        document.getElementById('complete_batch_date')?.focus?.();
         return;
     }
-    if (totalSold <= 0) {
-        toast('Enter the total PHP sold amount for this batch');
+    if (!Number.isFinite(totalSold) || totalSold <= 0) {
+        transactionDialogFeedback('liquidation_complete', 'Enter the total PHP sold amount for this batch');
+        document.getElementById('complete_batch_total')?.focus?.();
         return;
     }
     const prepared = (batch.lines || []).map(line => ({ line, item: db.stock.find(stock => stock.id === line.itemId) }));
@@ -6216,33 +6295,53 @@ async function submitLiquidationBatch(batchId) {
         return;
     }
     const beforeState = JSON.parse(JSON.stringify(db));
-    const totalWeight = prepared.reduce((sum, { line }) => sum + Number(line.weight || 0), 0), totalCost = prepared.reduce((sum, { line }) => sum + Number(line.cost || 0), 0);
-    let allocatedSold = 0;
-    const lines = prepared.map(({ line, item }, index) => {
-        const weight = Number(line.weight), costPortion = Number(line.cost), ratio = totalCost > 0 ? costPortion / totalCost : weight / totalWeight;
-        const sellingAmount = index === prepared.length - 1 ? roundMoney(totalSold - allocatedSold) : roundMoney(totalSold * ratio);
-        allocatedSold = roundMoney(allocatedSold + sellingAmount);
-        if (!line.pooledAllocation) {
-            item.currentWeight = 0;
-            item.cost = 0;
-            item.status = 'Liquidated';
-            delete item.liquidationBatchId;
+    const button = document.getElementById('complete_batch_submit');
+    liquidationRecordingBusy = true;
+    if (button) {
+        button.disabled = true;
+        button.textContent = 'Recording…';
+    }
+    try {
+        const totalWeight = prepared.reduce((sum, { line }) => sum + Number(line.weight || 0), 0), totalCost = prepared.reduce((sum, { line }) => sum + Number(line.cost || 0), 0);
+        let allocatedSold = 0;
+        const lines = prepared.map(({ line, item }, index) => {
+            const weight = Number(line.weight), costPortion = Number(line.cost), ratio = totalCost > 0 ? costPortion / totalCost : weight / totalWeight;
+            const sellingAmount = index === prepared.length - 1 ? roundMoney(totalSold - allocatedSold) : roundMoney(totalSold * ratio);
+            allocatedSold = roundMoney(allocatedSold + sellingAmount);
+            if (!line.pooledAllocation) {
+                item.currentWeight = 0;
+                item.cost = 0;
+                item.status = 'Liquidated';
+                delete item.liquidationBatchId;
+            }
+            return { itemId: item.id, assay: item.karat, weight: roundWeight(weight), sellingAmount, sellingRate: roundMoney(sellingAmount / weight), proceeds: sellingAmount, costPortion: roundMoney(costPortion), automaticCost: line.automaticCost ?? null, originalCost: line.originalCost ?? null, costBasisOverridden: line.costBasisOverridden === true, previousStatus: line.previousStatus || 'Available', pooledAllocation: line.pooledAllocation === true, partialAllocation: line.partialAllocation === true, sourcePoolId: line.sourcePoolId || null, originalSourcePoolId: line.originalSourcePoolId || null };
+        });
+        const uniqueRates = Array.from(new Set(lines.map(line => line.sellingRate))), liquidationId = nextSequenceId('L', db.liquidations);
+        const pool = batch.poolId ? db.inventoryPools.find(record => record.id === batch.poolId) : null, remaining = pool ? syncInventoryPool(pool) : null, poolIds = syncPoolsForLiquidationLines(lines, batch.poolId);
+        db.liquidations.push({ id: liquidationId, batchId: batch.id, batchName: batch.name, poolId: batch.poolId || null, originalPoolId: batch.originalPoolId || null, poolIds, poolName: batch.poolName || '', date, metal: batch.metal, buyer: batch.buyer, itemCount: liquidationItemCount(batch), sellingRate: uniqueRates.length === 1 ? uniqueRates[0] : null, releasedWeight: roundWeight(totalWeight), proceeds: roundMoney(totalSold), paymentStatus: val('complete_batch_payment'), cost: roundMoney(totalCost), margin: roundMoney(totalSold - totalCost), profitMargin: totalCost ? roundMoney((totalSold - totalCost) / totalCost * 100) : 0, lines, remainingPoolWeight: remaining?.weight, remainingPoolCost: remaining?.cost, remarks: val('complete_batch_notes').trim(), createdBy: currentUser?.displayName || '' });
+        db.liquidationBatches = db.liquidationBatches.filter(record => record.id !== batch.id);
+        if (!await saveDB()) {
+            db = beforeState;
+            render();
+            transactionDialogFeedback('liquidation_complete', lastLedgerSaveError || 'Liquidation was not recorded. Refresh the ledger before retrying.', true);
+            return;
         }
-        return { itemId: item.id, assay: item.karat, weight: roundWeight(weight), sellingAmount, sellingRate: roundMoney(sellingAmount / weight), proceeds: sellingAmount, costPortion: roundMoney(costPortion), automaticCost: line.automaticCost ?? null, originalCost: line.originalCost ?? null, costBasisOverridden: line.costBasisOverridden === true, previousStatus: line.previousStatus || 'Available', pooledAllocation: line.pooledAllocation === true, partialAllocation: line.partialAllocation === true, sourcePoolId: line.sourcePoolId || null, originalSourcePoolId: line.originalSourcePoolId || null };
-    });
-    const uniqueRates = Array.from(new Set(lines.map(line => line.sellingRate))), liquidationId = nextSequenceId('L', db.liquidations);
-    const pool = batch.poolId ? db.inventoryPools.find(record => record.id === batch.poolId) : null, remaining = pool ? syncInventoryPool(pool) : null, poolIds = syncPoolsForLiquidationLines(lines, batch.poolId);
-    db.liquidations.push({ id: liquidationId, batchId: batch.id, batchName: batch.name, poolId: batch.poolId || null, originalPoolId: batch.originalPoolId || null, poolIds, poolName: batch.poolName || '', date, metal: batch.metal, buyer: batch.buyer, itemCount: liquidationItemCount(batch), sellingRate: uniqueRates.length === 1 ? uniqueRates[0] : null, releasedWeight: roundWeight(totalWeight), proceeds: roundMoney(totalSold), paymentStatus: val('complete_batch_payment'), cost: roundMoney(totalCost), margin: roundMoney(totalSold - totalCost), profitMargin: totalCost ? roundMoney((totalSold - totalCost) / totalCost * 100) : 0, lines, remainingPoolWeight: remaining?.weight, remainingPoolCost: remaining?.cost, remarks: val('complete_batch_notes').trim(), createdBy: currentUser?.displayName || '' });
-    db.liquidationBatches = db.liquidationBatches.filter(record => record.id !== batch.id);
-    if (!await saveDB()) {
+        closeCompleteLiquidationBatch();
+        render();
+        toast(`Liquidation ${liquidationId} recorded`);
+    }
+    catch (error) {
         db = beforeState;
         render();
-        toast('Liquidation was not recorded; inventory changes were rolled back');
-        return;
+        transactionDialogFeedback('liquidation_complete', error.message || 'Could not confirm the save. Refresh before retrying.', true);
     }
-    closeCompleteLiquidationBatch();
-    render();
-    toast(`Liquidation ${liquidationId} recorded`);
+    finally {
+        liquidationRecordingBusy = false;
+        if (button) {
+            button.disabled = false;
+            button.textContent = 'Record liquidation';
+        }
+    }
 }
 let editingLiquidationId = null;
 function openLiquidationEdit(id) {

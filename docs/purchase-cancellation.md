@@ -25,3 +25,9 @@ If there is no current or previous configured cash balance, a Cash cancellation 
 The inventory removal, audit creation, cashflow update, and ledger revision increment run in one SQLite/libSQL write batch. Guards compare both the expected ledger revision and original cashflow settings value. A conflicting edit aborts the transaction. The unique audit key prevents repeat cancellation. Ordinary cash adjustments also compare their original cashflow value before writing, so a stale adjustment cannot overwrite a reversal.
 
 Tests cover isolated HTTP authentication, admin-only authorization, actual SQLite rollback, repeated requests, cash and non-cash purchases, latest-set baselines, movement resets, historical carry-over, later purchases, and downstream inventory links. They use synthetic data in temporary databases and do not change production records.
+
+## Deployment routing and dialog recovery
+
+The nested cancellation URL has an explicit Vercel entry point at `api/cashflow/cancel-purchase.ts`; the single-segment API fallback does not reliably route nested URLs. An unauthenticated production smoke request must reach the application's JSON 401 response rather than the platform's plain-text 404. Local HTTP tests alone do not verify Vercel filesystem routing.
+
+Reversal and liquidation forms show validation and actual server errors inside their dialogs. Refresh ledger reloads and reviews current records while preserving the user's reason or sale draft; it never automatically replays a financial write. The Record liquidation button is locked only while its save is pending and is restored after a failure.
