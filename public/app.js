@@ -1637,7 +1637,7 @@ function openAdminEditModal(title, formMarkup, saveAction, deleteAction = '') {
     modal.innerHTML = `<div class="edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin_edit_title">
     <div class="summary-modal-head"><div><div class="eyebrow">Administrator edit</div><h2 id="admin_edit_title">${esc(title)}</h2></div><button class="modal-close" onclick="closeAdminEditModal()" aria-label="Close">×</button></div>
     ${formMarkup}
-    <div class="form-actions">${deleteAction ? `<button class="btn danger" onclick="${deleteAction}()">${deleteAction === 'deleteLiquidationRecord' ? 'Reverse liquidation' : 'Delete record'}</button>` : ''}<button class="btn secondary" onclick="closeAdminEditModal()">Cancel</button><button class="btn" onclick="${saveAction}()">Save changes</button></div>
+    <div class="form-actions">${deleteAction ? `<button class="btn danger" onclick="${deleteAction}()">${deleteAction === 'deleteLiquidationRecord' ? 'Reverse liquidation' : deleteAction === 'reverseInventoryPurchase' ? 'Reverse purchase' : 'Delete record'}</button>` : ''}<button class="btn secondary" onclick="closeAdminEditModal()">Cancel</button><button class="btn" onclick="${saveAction}()">Save changes</button></div>
   </div>`;
     modal.addEventListener('click', event => { if (event.target === modal)
         closeAdminEditModal(); });
@@ -5466,7 +5466,7 @@ function openInventoryEdit(id) {
     <div class="field"><label>Item type</label><select id="edit_inventory_type"><option ${item.itemType === 'Jewelry' ? 'selected' : ''}>Jewelry</option><option ${item.itemType === 'Scrap' ? 'selected' : ''}>Scrap</option></select></div>
     <div class="field span-2"><label>Remarks</label><textarea id="edit_inventory_remarks">${esc(item.remarks || '')}</textarea></div>
     <div class="form-actions" style="justify-content:flex-start;margin-top:10px;"><button type="button" class="btn secondary small" onclick="openInventorySplitModal('${esc(item.id)}')">Split inventory</button><span class="form-note">Separate part of the current weight into a new inventory record.</span></div>
-  </div><p class="form-note">An Administrator can correct the current inventory weight in either direction. Original metal, purchase weight, rate, and payout remain locked; the existing remaining cost is not recalculated from the weight.</p>`, 'saveInventoryEdit', 'deleteInventoryRecord');
+  </div><p class="form-note">An Administrator can correct the current inventory weight in either direction. Original metal, purchase weight, rate, and payout remain locked; the existing remaining cost is not recalculated from the weight.</p>`, 'saveInventoryEdit', isPurchaseRecord(item) ? 'reverseInventoryPurchase' : 'deleteInventoryRecord');
 }
 function toggleInventoryEditCustomPurity() {
     const custom = val('edit_inventory_karat') === '__custom__';
@@ -5633,18 +5633,34 @@ async function saveInventoryEdit() {
     render();
     toast('Inventory record updated');
 }
+function reverseInventoryPurchase() {
+    if (!adminEditGuard())
+        return;
+    const item = db.stock.find(item => item.id === editingInventoryId);
+    if (!item || !isPurchaseRecord(item)) {
+        toast('Choose the original purchase receipt in Purchase history.');
+        return;
+    }
+    const receiptId = String(item.batchId || item.id);
+    closeAdminEditModal();
+    openPurchaseHistoryReversal(receiptId);
+}
 async function deleteInventoryRecord() {
     if (!adminEditGuard())
         return;
     const item = db.stock.find(s => s.id === editingInventoryId);
     if (!item)
         return;
+    if (isPurchaseRecord(item)) {
+        reverseInventoryPurchase();
+        return;
+    }
     const linked = db.liquidations.some(record => (record.lines || []).some(line => line.itemId === item.id)) ||
         db.inventoryPools.some(pool => (pool.itemIds || []).includes(item.id)) ||
         db.liquidationBatches.some(record => (record.lines || []).some(line => line.itemId === item.id)) ||
         db.refiningBatches.some(record => (record.itemIds || []).includes(item.id) || record.outputItemId === item.id) || db.retailSales.some(record => record.itemId === item.id);
     if (linked) {
-        toast('This item is linked to a completed transaction. Delete that transaction first.');
+        toast('This record cannot be deleted while linked to a pool, liquidation, refining or retail transaction. Reverse the linked operation first; no item or cash was changed.');
         return;
     }
     if (!await confirmDeletion('Delete inventory record?', `Permanently remove this ${item.metal} ${item.karat} item from inventory.`, [

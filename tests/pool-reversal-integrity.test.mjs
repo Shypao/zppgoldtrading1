@@ -137,3 +137,12 @@ test('returning from a mixed batch leaves unrelated stock committed and clears s
  const pooled=prepareLiquidationReturn(state,{operationId:'return_pool_mixed',batchId:'LB-0001',itemId:'a',revision:3},admin);assert.equal(pooled.result.pools[0].remainingWeight,5);assert.deepEqual(pooled.result.batch.lines.map(line=>line.itemId),['unrelated']);assert.equal(pooled.result.batch.poolId,undefined);assert.equal(pooled.result.batch.originalPoolId,pool.id);assert.equal(pooled.state.stock.find(item=>item.id==='unrelated').status,'For Liquidation');
  const cancelled=preparePurchaseCancellation(pooled.state,settings,'buy-a',date,'Backout',admin,now);validateLedgerIntegrity(cancelled.state);assert.equal(cancelled.state.stock.find(item=>item.id==='unrelated').status,'For Liquidation');assert.equal(cancelled.cancellation.cashReturned,1000);
 `));
+
+
+test('a liquidated Walk-in purchase must reverse its sale before its audited cash refund',()=>check(`
+ state.inventoryPools=[];state.stock=[a];delete a.inventoryPoolId;a.customerName='';a.status='Liquidated';sale.poolId=null;sale.releasedWeight=2;sale.cost=1000;sale.proceeds=1200;sale.lines=[{itemId:'a',weight:2,costPortion:1000,previousStatus:'Available'}];
+ let dependency;try{preparePurchaseCancellation(state,settings,'buy-a',date,'Incorrect Walk-in purchase',admin,now);}catch(error){dependency=error;}
+ assert.match(dependency.message,/Reverse linked liquidation L-0001/);assert.equal(dependency.dependencies[0].type,'recorded');assert.equal(state.stock.length,1);assert.equal(cashflowSales(state,date).cashSales,1200);
+ const reversed=prepareLiquidationReversal(state,sale.id,'Incorrect Walk-in sale',admin);assert.equal(reversed.stock[0].currentWeight,2);assert.equal(reversed.stock[0].cost,1000);assert.equal(cashflowSales(reversed.state,date).cashSales,0);
+ const cancelled=preparePurchaseCancellation(reversed.state,settings,'buy-a',date,'Seller backed out',admin,now);assert.equal(cancelled.state.stock.length,0);assert.equal(cancelled.cancellation.cashReturned,1000);assert.equal(cancelled.cancellation.items[0].customerName,'');assert.equal(cancelled.cancellation.reason,'Seller backed out');const records=cashflowRecordsWithCancellations(cancelled.state.stock,[cancelled.cancellation]);assert.equal(cashflowBalanceForSettingRecords(records,date,cancelled.settings.days[date]),10000);
+`));
