@@ -31,3 +31,11 @@ Tests cover isolated HTTP authentication, admin-only authorization, actual SQLit
 The nested cancellation URL has an explicit Vercel entry point at `api/cashflow/cancel-purchase.ts`; the single-segment API fallback does not reliably route nested URLs. An unauthenticated production smoke request must reach the application's JSON 401 response rather than the platform's plain-text 404. Local HTTP tests alone do not verify Vercel filesystem routing.
 
 Reversal and liquidation forms show validation and actual server errors inside their dialogs. Refresh ledger reloads and reviews current records while preserving the user's reason or sale draft; it never automatically replays a financial write. The Record liquidation button is locked only while its save is pending and is restored after a failure.
+
+## A dependency warning is not a reversal
+
+Purchase history now states explicitly when a purchase was **not** reversed and no cash was returned. It identifies open batch IDs or completed liquidation IDs and offers **Open linked Liquidation**. This button only navigates to the relevant batch/sale; it does not return stock, cancel other purchases, or refund cash.
+
+For an open batch, use **Edit batch → Return to Inventory** for the relevant item/pool, then retry **Reverse purchase**. A completed sale must be reversed first. Returns use `POST /api/liquidation-return`, sending only an operation ID, revision, batch ID and optional item ID. A selected pool returns its allocations in that batch together and retains its pool ID and component links. Unrelated batch items remain committed. Whole-batch returns remain supported.
+
+An open-batch return atomically restores inventory and acquisition cost, updates/removes the open batch, and archives its original snapshot/returned allocations. It makes no cashflow or completed-sale change. Only the subsequent confirmed purchase cancellation refunds its Cash portion. This compact return path avoids the full-ledger HTTP 413 limit.

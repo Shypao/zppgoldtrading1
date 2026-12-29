@@ -5,7 +5,7 @@ import test from 'node:test';
 function check(code){
  const script=`import assert from 'node:assert/strict';
  import {DatabaseSync} from 'node:sqlite';
- import {prepareLiquidationCompletion,liquidationCompletionStatements,prepareLiquidationReversal,liquidationReversalStatements,preparePurchaseCancellation,purchaseCancellationStatements,validateLedgerIntegrity,cashflowSales,cashflowRecordsWithCancellations,cashflowBalanceForSettingRecords} from './src/server.ts';
+ import {prepareLiquidationReturn,liquidationReturnStatements,prepareLiquidationCompletion,liquidationCompletionStatements,prepareLiquidationReversal,liquidationReversalStatements,preparePurchaseCancellation,purchaseCancellationStatements,validateLedgerIntegrity,cashflowSales,cashflowRecordsWithCancellations,cashflowBalanceForSettingRecords} from './src/server.ts';
  const admin={role:'admin',displayName:'Admin'},date='2026-11-08',now=new Date(date+'T14:00:00Z');
  const source=(id,karat,weight,cost)=>({id,batchId:'buy-'+id,date,recordedAt:date+'T10:00:00Z',customerName:'Same seller',metal:'Gold',karat,itemType:'Scrap',status:'Available',inventoryPoolId:'POOL-0001',netWeight:weight,currentWeight:0,payout:cost,cost:0,paymentMethod:id==='a'?'Cash':'Bank'});
  const a=source('a','18K',2,1000),b=source('b','22K',3,2000);
@@ -116,4 +116,15 @@ test('small sale proceeds are allocated without negative rounding lines',()=>che
  state.liquidations=[];state.liquidationBatches=[{id:'LB-0001',metal:'Gold',poolId:pool.id,buyer:'Buyer',lines:sale.lines.map(line=>({...line,cost:line.costPortion}))}];
  const p=prepareLiquidationCompletion(state,{operationId:'complete_rounding_test',batchId:'LB-0001',revision:3,date,totalSold:.01,paymentStatus:'Pending'},admin);
  assert.equal(p.result.record.lines.reduce((sum,line)=>sum+line.proceeds,0),.01);assert.equal(p.result.record.lines.every(line=>line.proceeds>=0),true);
+`));
+
+
+test('open-batch return is atomic, preserves one pool and does not touch sale or cashflow records',()=>check(`
+ state.liquidations=[];state.liquidationBatches=[{id:'LB-0001',metal:'Gold',poolId:pool.id,buyer:'Buyer',lines:sale.lines.map(line=>({...line,cost:line.costPortion}))}];
+ const p=prepareLiquidationReturn(state,{operationId:'return_atomic_test',batchId:'LB-0001',revision:3},admin);assert.equal(p.result.pools.length,1);assert.equal(p.result.pools[0].id,pool.id);assert.equal(p.result.pools[0].remainingCost,3000);assert.equal(p.result.pools[0].remainingWeight,5);assert.equal(p.state.liquidations.length,0);
+ const database=new DatabaseSync(':memory:');database.exec('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE inventory(id TEXT PRIMARY KEY,data TEXT NOT NULL);CREATE TABLE inventory_pools(id TEXT PRIMARY KEY,data TEXT NOT NULL);CREATE TABLE liquidation_batches(id TEXT PRIMARY KEY,data TEXT NOT NULL)');
+ database.prepare('INSERT INTO settings VALUES (?,?)').run('ledger_revision','3');database.prepare('INSERT INTO settings VALUES (?,?)').run('cashflow','unchanged');for(const item of state.stock)database.prepare('INSERT INTO inventory VALUES (?,?)').run(item.id,JSON.stringify(item));database.prepare('INSERT INTO inventory_pools VALUES (?,?)').run(pool.id,JSON.stringify(pool));database.prepare('INSERT INTO liquidation_batches VALUES (?,?)').run('LB-0001',JSON.stringify(state.liquidationBatches[0]));
+ const execute=statements=>{database.exec('BEGIN IMMEDIATE');try{for(const st of statements)database.prepare(st.sql).run(...(st.args||[]));database.exec('COMMIT');return true;}catch{database.exec('ROLLBACK');return false;}};const statements=liquidationReturnStatements(state,p);
+ assert.equal(execute([...statements,{sql:'INSERT INTO absent_table VALUES (1)'}]),false);assert.equal(JSON.parse(database.prepare('SELECT data FROM inventory_pools').get().data).remainingWeight,0);assert.equal(database.prepare('SELECT COUNT(*) AS n FROM liquidation_batches').get().n,1);assert.equal(database.prepare("SELECT COUNT(*) AS n FROM settings WHERE key GLOB 'liquidation_return:*'").get().n,0);
+ assert.equal(execute(statements),true);assert.equal(execute(statements),false);assert.equal(JSON.parse(database.prepare('SELECT data FROM inventory_pools').get().data).remainingWeight,5);assert.equal(database.prepare("SELECT value FROM settings WHERE key='cashflow'").get().value,'unchanged');
 `));

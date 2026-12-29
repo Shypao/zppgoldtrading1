@@ -2057,6 +2057,7 @@ function updateCashflowAdjustmentSearch(value) {
 }
 let pendingCashflowPurchaseCancellation = null;
 let cashflowPurchaseCancellationBusy = false;
+let purchaseCancellationDependencies = [];
 function closeCashflowPurchaseCancellation() {
     if (cashflowPurchaseCancellationBusy)
         return;
@@ -2088,15 +2089,30 @@ function openPurchaseCancellation(transaction, date, source) {
     if (!adminEditGuard() || cashflowPurchaseCancellationBusy)
         return;
     closeCashflowPurchaseCancellation();
-    pendingCashflowPurchaseCancellation = { transactionId: transaction.id, date, revision: db._revision, source, compact: source === 'purchase-history' };
+    pendingCashflowPurchaseCancellation = { transactionId: transaction.id, date, revision: db._revision, source, compact: true };
+    purchaseCancellationDependencies = [];
     const modal = document.createElement('div');
     modal.id = 'cashflow_purchase_cancel_modal';
     modal.className = 'modal-backdrop';
-    modal.innerHTML = `<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate || pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Only this receipt is cancelled. Unused pool components are detached without cancelling other purchases. Reverse linked liquidation, refining, or splits first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><p id="purchase_cancel_error" class="form-note transaction-dialog-error" role="alert" hidden></p><div class="form-actions"><button id="purchase_cancel_refresh" class="btn secondary transaction-dialog-refresh" type="button" onclick="refreshTransactionDialog('purchase_cancel')" hidden>Refresh ledger</button><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
+    modal.innerHTML = `<div class="inventory-move-modal" role="dialog" aria-modal="true" aria-labelledby="cashflow_purchase_cancel_title"><div class="summary-modal-head"><div><p class="eyebrow">Cancel recorded buying transaction</p><h2 id="cashflow_purchase_cancel_title">Reverse purchase?</h2></div><button class="modal-close" type="button" onclick="closeCashflowPurchaseCancellation()" aria-label="Close">×</button></div><p>This cancels the whole transaction and removes its items from inventory. Its Cash payment is returned to the current cashflow day; non-cash payments do not change cash on hand.</p><div class="move-confirmation-summary"><div><span>Seller</span><strong>${esc(transaction.customerName)}</strong></div><div><span>Purchase date</span><strong>${fmtDate(transaction.purchaseDate || pendingCashflowPurchaseCancellation.date)}</strong></div><div><span>Items</span><strong>${transaction.itemCount}</strong></div><div><span>Total purchase</span><strong>${fmtMoney(transaction.payout)}</strong></div></div><p class="form-note">${esc(transaction.items.join(' · '))}</p><p class="form-note">Only this receipt is cancelled. Unused pool components are detached without cancelling other purchases. Reverse linked liquidation, refining, or splits first. The cancellation and cash reversal remain in history.</p><div class="field"><label for="cashflow_purchase_cancel_reason">Reason for cancellation</label><textarea id="cashflow_purchase_cancel_reason" maxlength="500" placeholder="Example: Seller was not paid; purchase cancelled"></textarea></div><p id="purchase_cancel_error" class="form-note transaction-dialog-error" role="alert" hidden></p><div class="form-actions"><button id="purchase_cancel_dependency" class="btn secondary transaction-dialog-refresh" type="button" onclick="openPurchaseReversalDependency()" hidden>Open linked Liquidation</button><button id="purchase_cancel_refresh" class="btn secondary transaction-dialog-refresh" type="button" onclick="refreshTransactionDialog('purchase_cancel')" hidden>Refresh ledger</button><button class="btn secondary" type="button" onclick="closeCashflowPurchaseCancellation()">Keep purchase</button><button id="cashflow_purchase_cancel_submit" class="btn danger" type="button" onclick="submitCashflowPurchaseCancellation()">Confirm revert purchase</button></div></div>`;
     modal.addEventListener('click', event => { if (event.target === modal)
         closeCashflowPurchaseCancellation(); });
     document.body.appendChild(modal);
     modal.querySelector('textarea')?.focus();
+}
+function openPurchaseReversalDependency() {
+    if (!adminEditGuard() || cashflowPurchaseCancellationBusy)
+        return;
+    const dependency = purchaseCancellationDependencies[0];
+    if (!dependency)
+        return;
+    closeCashflowPurchaseCancellation();
+    closePurchaseSellerItems();
+    goTab('liquidation');
+    if (dependency.type === 'open')
+        openLiquidationBatchEdit(dependency.id);
+    else
+        openLiquidationEdit(dependency.id);
 }
 async function submitCashflowPurchaseCancellation() {
     if (!adminEditGuard() || cashflowPurchaseCancellationBusy || !pendingCashflowPurchaseCancellation)
@@ -2117,8 +2133,15 @@ async function submitCashflowPurchaseCancellation() {
     try {
         const response = await fetch('/api/cashflow/cancel-purchase', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...pending, reason }) });
         const result = await response.json().catch(() => null);
-        if (!response.ok)
+        if (!response.ok) {
+            purchaseCancellationDependencies = Array.isArray(result?.liquidationDependencies) ? result.liquidationDependencies : [];
+            const dependencyButton = document.getElementById('purchase_cancel_dependency');
+            if (dependencyButton) {
+                dependencyButton.hidden = !purchaseCancellationDependencies.length;
+                dependencyButton.textContent = purchaseCancellationDependencies[0]?.type === 'recorded' ? 'Open recorded Liquidation' : 'Open linked Liquidation';
+            }
             throw new Error(result?.error || `Purchase reversal failed (HTTP ${response.status}). Refresh the ledger before retrying.`);
+        }
         if (!result)
             throw new Error('The server did not confirm the reversal. Refresh the ledger before retrying.');
         if (result.state)
@@ -6120,12 +6143,52 @@ function detachLiquidationBatchLine(batch, lineIndex) {
     }
     return true;
 }
+const liquidationReturning = new Set();
+async function returnLiquidationInventory(batchId, itemId = null) {
+    if (!adminEditGuard() || liquidationReturning.has(batchId))
+        return;
+    liquidationReturning.add(batchId);
+    toast('Returning to Inventory…');
+    try {
+        const response = await fetch('/api/liquidation-return', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operationId: uid('liquidation_return'), batchId, revision: db._revision, ...(itemId ? { itemId } : {}) }) });
+        const result = await response.json().catch(() => null);
+        if (!response.ok)
+            throw new Error(result?.error || `Return failed (HTTP ${response.status}). Refresh the ledger before retrying.`);
+        if (!Number.isInteger(result?.revision) || !Array.isArray(result.stock) || !Array.isArray(result.pools))
+            throw new Error('The server did not confirm the return. Refresh before retrying.');
+        for (const [key, records] of [['stock', result.stock], ['inventoryPools', result.pools]]) {
+            const patches = new Map(records.map(item => [item.id, item]));
+            db[key] = db[key].map(item => patches.get(item.id) || item);
+        }
+        db.liquidationBatches = db.liquidationBatches.filter(batch => batch.id !== batchId).concat(result.batch ? [result.batch] : []);
+        db._revision = result.revision;
+        closeOpenLiquidationBatchModal();
+        render();
+        if (itemId && result.batch)
+            openLiquidationBatchEdit(batchId);
+        toast('Returned to Inventory. Purchase cancellation is separate; no cash was refunded.');
+    }
+    catch (error) {
+        toast(error.message || 'Inventory was not returned. Refresh before retrying.');
+    }
+    finally {
+        liquidationReturning.delete(batchId);
+    }
+}
 async function returnLiquidationBatchItem(batchId, lineIndex) {
     if (!adminEditGuard())
         return;
     const batch = db.liquidationBatches.find(record => record.id === batchId);
     if (!batch)
         return;
+    if (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:')) {
+        const line = batch.lines?.[Number(lineIndex)];
+        if (!line) {
+            toast('This batch item changed. Refresh before retrying.');
+            return;
+        }
+        return returnLiquidationInventory(batchId, line.itemId);
+    }
     const beforeState = JSON.parse(JSON.stringify(db));
     if (!detachLiquidationBatchLine(batch, lineIndex)) {
         toast('This batch item could not be returned');
@@ -6171,6 +6234,8 @@ async function returnLiquidationBatch(id) {
         return;
     if (!confirm(`Return every item in “${batch.name}” to Current Inventory?`))
         return;
+    if (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:'))
+        return returnLiquidationInventory(id);
     const beforeState = JSON.parse(JSON.stringify(db));
     const linked = (batch.lines || []).map(line => ({ line, item: db.stock.find(stock => stock.id === line.itemId) }));
     if (linked.some(({ line, item }) => !item || (line.pooledAllocation ? Number(item.currentWeight) + Number(line.weight) > Number(item.netWeight) + Number(item.inventoryWeightAdjustment || 0) + 0.005 : item.status !== 'For Liquidation' || item.liquidationBatchId !== batch.id))) {

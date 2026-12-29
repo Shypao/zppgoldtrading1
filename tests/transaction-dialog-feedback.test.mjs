@@ -14,6 +14,7 @@ async function harness(){
   requests.push({url,method:options.method||'GET',body:options.body?JSON.parse(options.body):null});
   if(options.method!=='PUT'&&url==='/api/state')return {ok:true,status:200,json:async()=>structuredClone(latest)};
   if(pause)await pause;
+  if(url==='/api/liquidation-return'&&allowSave)return {ok:true,status:200,json:async()=>({ok:true,revision:4,stock:latest.stock.map(item=>({...item,currentWeight:item.netWeight,cost:item.payout,status:'Available'})),pools:latest.inventoryPools.map(pool=>({...pool,remainingWeight:pool.originalWeight,remainingCost:pool.originalCost,status:'ACTIVE'})),batch:null,removedBatchId:'LB-0001'})};
   return {ok:allowSave,status:allowSave?200:409,json:async()=>allowSave?{ok:true,revision:4,record:{id:'L-0001',batchId:'LB-0001'},stock:[],pools:[],removedBatchId:'LB-0001'}:{error:'The ledger changed in another session. Refresh and try again.'}};
  }});
  vm.runInContext(source+`
@@ -22,7 +23,7 @@ async function harness(){
  db.inventoryPools=[{id:'POOL-0001',metal:'Gold',karat:'18K',itemIds:['a'],originalWeight:2,originalCost:1000,remainingWeight:0,remainingCost:0,status:'FULLY LIQUIDATED',onHold:false}];
  db.liquidationBatches=[{id:'LB-0001',name:'Synthetic pool',metal:'Gold',poolId:'POOL-0001',buyer:'Buyer',lines:[{itemId:'a',sourcePoolId:'POOL-0001',pooledAllocation:true,weight:2,cost:1000,previousStatus:'Available'}]}];
  render=()=>{};toast=message=>messages.push(message);
- globalThis.api={state:()=>db,pad(){db.pricingHistory=[{id:'unrelated-history',padding:'x'.repeat(5_000_000)}];},submit:()=>submitLiquidationBatch('LB-0001'),open:()=>openCompleteLiquidationBatch('LB-0001'),refresh:()=>refreshTransactionDialog('liquidation_complete'),reverse:()=>openPurchaseHistoryReversal('buy-a'),cancel:submitCashflowPurchaseCancellation};`,Object.assign(context,{messages}));
+ globalThis.api={state:()=>db,pad(){db.pricingHistory=[{id:'unrelated-history',padding:'x'.repeat(5_000_000)}];},submit:()=>submitLiquidationBatch('LB-0001'),returnInventory:()=>returnLiquidationInventory('LB-0001'),open:()=>openCompleteLiquidationBatch('LB-0001'),refresh:()=>refreshTransactionDialog('liquidation_complete'),reverse:()=>openPurchaseHistoryReversal('buy-a'),cancel:submitCashflowPurchaseCancellation};`,Object.assign(context,{messages}));
  latest=structuredClone(context.api.state());latest._revision=3;context.api.open();
  return {api:context.api,elements,requests,messages,allow(){allowSave=true;},hold(){let release;pause=new Promise(resolve=>release=resolve);return release;}};
 }
@@ -56,4 +57,9 @@ test('Reverse purchase displays reason validation and server rejection inside it
 test('Record liquidation sends a small batch-only request even with a ledger above the deployment upload limit',async()=>{
  const h=await harness();h.api.pad();h.allow();assert.ok(JSON.stringify(h.api.state()).length>4_500_000);
  await h.api.submit();assert.equal(h.requests.length,1);assert.equal(h.requests[0].url,'/api/liquidation-complete');assert.ok(JSON.stringify(h.requests[0].body).length<1024);assert.equal(h.requests[0].body.stock,undefined);assert.equal(h.requests[0].body.pricingHistory,undefined);assert.equal(h.api.state().pricingHistory[0].padding.length,5_000_000);assert.equal(h.api.state().liquidations.length,1);
+});
+
+
+test('Return to Inventory sends a compact request and never performs a purchase refund',async()=>{
+ const h=await harness();h.api.pad();h.allow();await h.api.returnInventory();assert.equal(h.requests.length,1);assert.equal(h.requests[0].url,'/api/liquidation-return');assert.ok(JSON.stringify(h.requests[0].body).length<512);assert.equal(h.api.state().stock[0].currentWeight,2);assert.equal(h.api.state().stock[0].cost,1000);assert.equal(h.api.state().inventoryPools[0].id,'POOL-0001');assert.equal(h.api.state().liquidations.length,0);assert.equal(h.api.state().pricingHistory[0].padding.length,5_000_000);
 });

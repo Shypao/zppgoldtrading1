@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';import test from 'node:test';import {readFile} from 'node:fs/promises';import vm from 'node:vm';
-async function harness(role='admin',{ok=true,pause=false}={}){
+async function harness(role='admin',{ok=true,pause=false,dependency=false}={}){
  const source=(await readFile(new URL('../public/app.js',import.meta.url),'utf8')).replace(/initializeAuth\(\);\s*$/,'');const elements={},requests=[],messages=[];let release;
  const waiting=new Promise(resolve=>{release=resolve;});
  const document={getElementById:id=>elements[id]||null,querySelectorAll:()=>[],createElement:()=>({addEventListener(){},querySelector:()=>({focus(){}}),remove(){delete elements[this.id];}}),body:{classList:{remove(){},add(){}},appendChild(element){elements[element.id]=element;}}};
- const context=vm.createContext({console,document,fetch:async(url,options)=>{requests.push({url,body:JSON.parse(options.body)});if(pause)await waiting;return {ok,status:ok?200:409,json:async()=>ok?{ok:true,revision:8,removedItemIds:['a1','a2'],cashReturned:500}:{error:'The ledger changed'}};}});
+ const context=vm.createContext({console,document,fetch:async(url,options)=>{requests.push({url,body:JSON.parse(options.body)});if(pause)await waiting;return {ok,status:ok?200:409,json:async()=>ok?{ok:true,revision:8,removedItemIds:['a1','a2'],cashReturned:500}:{error:dependency?'Purchase was NOT reversed. Return the linked items from LB-0001 to Inventory first. No cash was returned.':'The ledger changed',...(dependency?{liquidationDependencies:[{id:'LB-0001',type:'open'}]}:{})}};}});
  vm.runInContext(source+`\nseedEmptyLedger();ensureShape();currentUser={id:'viewer',role:${JSON.stringify(role)},displayName:'Staff viewer',permissions:[]};db._revision=7;
  const base={customerName:'Same seller',date:'2026-12-24',recordedAt:'2026-12-23T19:00:00.000Z',metal:'Gold',karat:'18K',itemType:'Scrap',status:'Available',currentWeight:1,netWeight:1,payout:250,cost:250,paymentMethod:'Cash'};
  db.stock=[{...base,id:'a1',batchId:'buy-a'},{...base,id:'a2',batchId:'buy-a',metal:'Silver',karat:'925'},{...base,id:'b',batchId:'buy-b',payout:900},{...base,id:'old',date:'2026-12-01',batchId:'buy-old'}];if(currentUser.role==='staff')db.stock.push({...base,id:'split-copy',batchId:'buy-a',inventorySplitFromId:'a1'});
  syncCashflow=async()=>{};render=()=>{};
- globalThis.api={anonymousTabs(){const previous=currentUser;currentUser=null;try{return allowedTabs();}finally{currentUser=previous;}},legacy(){db.stock[0].recordedAt=null;db.stock[1].recordedAt=null;},tabs:()=>allowedTabs(),history:renderPurchaseHistory,key:()=>purchaseSellerKey(db.stock[0]),seller(action){openPurchaseSellerAction({dataset:{purchaseSellerKey:purchaseSellerKey(db.stock[0])},focus(){}},action);},receipt:openPurchaseReceipt,reverse:openPurchaseHistoryReversal,pending:()=>pendingCashflowPurchaseCancellation,submit:submitCashflowPurchaseCancellation,state:()=>db,scope:()=>purchaseReceiptScope};`,context);
+ globalThis.api={anonymousTabs(){const previous=currentUser;currentUser=null;try{return allowedTabs();}finally{currentUser=previous;}},legacy(){db.stock[0].recordedAt=null;db.stock[1].recordedAt=null;},tabs:()=>allowedTabs(),history:renderPurchaseHistory,key:()=>purchaseSellerKey(db.stock[0]),seller(action){openPurchaseSellerAction({dataset:{purchaseSellerKey:purchaseSellerKey(db.stock[0])},focus(){}},action);},receipt:openPurchaseReceipt,reverse:openPurchaseHistoryReversal,pending:()=>pendingCashflowPurchaseCancellation,navigateDependency(){const previousGo=goTab,previousOpen=openLiquidationBatchEdit;const navigation={};goTab=id=>navigation.tab=id;openLiquidationBatchEdit=id=>navigation.batch=id;try{openPurchaseReversalDependency();}finally{goTab=previousGo;openLiquidationBatchEdit=previousOpen;}return navigation;},submit:submitCashflowPurchaseCancellation,state:()=>db,scope:()=>purchaseReceiptScope};`,context);
  context.toast=message=>messages.push(message);elements.cashflow_purchase_cancel_reason={value:'Seller backed out before payment'};
  return {api:context.api,elements,requests,messages,release};
 }
@@ -44,3 +44,10 @@ test('failed history reversal leaves the purchases and revision intact',async()=
 });
 
 test('legacy receipts without recorded timestamps reverse against their saved purchase date',async()=>{const {api}=await harness();api.legacy();api.reverse('buy-a');assert.equal(api.pending().date,'2026-12-24');});
+
+
+test('a blocked history reversal opens the linked liquidation without automatically returning stock or refunding cash',async()=>{
+ const {api,elements,requests,messages}=await harness('admin',{ok:false,dependency:true});api.reverse('buy-a');elements.purchase_cancel_dependency={hidden:true,textContent:''};
+ await api.submit();assert.match(messages.at(-1),/Purchase was NOT reversed/);assert.equal(elements.purchase_cancel_dependency.hidden,false);assert.equal(api.state().stock.length,4);assert.equal(api.state()._revision,7);
+ const navigation=api.navigateDependency();assert.equal(navigation.tab,'liquidation');assert.equal(navigation.batch,'LB-0001');assert.equal(requests.length,1,'opening a dependency must never send a return or refund request');
+});
